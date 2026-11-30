@@ -19,6 +19,9 @@ import {
   Edit2,
   Car,
   Truck,
+  Archive,
+  DollarSign,
+  AlertCircle,
 } from 'lucide-react';
 import { supabase } from '../lib/supabaseClient';
 import {
@@ -26,13 +29,24 @@ import {
   getCachedCatalogoSync,
   invalidateCatalogoCache,
 } from '../lib/queryCache';
-import { formatUSD, formatVES, parseVenezuelanNumber } from '../lib/formatters';
+import { formatUSD, formatVES, formatDate, parseVenezuelanNumber } from '../lib/formatters';
 import { getBackdropProps } from '../lib/modalBackdrop';
 import { useFloatingDropdown } from '../lib/floatingDropdown';
 import { obtenerFotoRepuesto } from '../lib/repuestosImagenes';
+import {
+  getDeletedRecepciones,
+  recordDeletedRecepcion,
+  recordBulkDeletedRecepciones,
+  removeDeletedRecepcion,
+  clearDeletedRecepciones,
+  getDeletedProductos,
+  removeDeletedProducto,
+  clearDeletedProductos,
+} from '../lib/auditHistory';
 import ModalZoomRepuesto from './ModalZoomRepuesto';
 import ConfirmModal from './ui/ConfirmModal';
 import ToastNotification from './ui/ToastNotification';
+import PaginationBar from './ui/PaginationBar';
 
 const PROVEEDORES_SUGERIDOS = [
   'ATS Distribuidora',
@@ -91,9 +105,22 @@ export default function ModuloIngresoMercancia({
   const [toast, setToast] = useState(null);
   const [confirmState, setConfirmState] = useState(null); // { type: 'reset' | 'submit' | 'clearHistory' }
 
+  const [vistaTab, setVistaTab] = useState('nueva'); // 'nueva' | 'historico'
+  const [subTabHistorico, setSubTabHistorico] = useState('todo'); // 'entradas' | 'eliminados' | 'todo'
+  const [busquedaHist, setBusquedaHist] = useState('');
+  const [filtroFechaHist, setFiltroFechaHist] = useState('todas');
+  const [paginaHist, setPaginaHist] = useState(1);
+  const [porPaginaHist, setPorPaginaHist] = useState(10);
+
   const [repuestoZoom, setRepuestoZoom] = useState(null);
-  const [verHistorial, setVerHistorial] = useState(false);
   const [recepcionDetalleModal, setRecepcionDetalleModal] = useState(null);
+  const [recepcionAEliminar, setRecepcionAEliminar] = useState(null);
+  const [motivoEliminacionRec, setMotivoEliminacionRec] = useState('');
+  const [revertirStockAlEliminar, setRevertirStockAlEliminar] = useState(false);
+  const [procesandoElimRec, setProcesandoElimRec] = useState(false);
+
+  const [eliminadosRecepciones, setEliminadosRecepciones] = useState(() => getDeletedRecepciones());
+  const [eliminadosProductos, setEliminadosProductos] = useState(() => getDeletedProductos());
 
   const [modalCrearExpress, setModalCrearExpress] = useState(null);
   const [guardandoNuevoProd, setGuardandoNuevoProd] = useState(false);
@@ -221,6 +248,192 @@ export default function ModuloIngresoMercancia({
     } catch (e) {
       console.error('Error guardando historial de recepciones:', e);
     }
+  }, [historialRecepciones]);
+
+  useEffect(() => {
+    if (vistaTab === 'historico') {
+      setEliminadosRecepciones(getDeletedRecepciones());
+      setEliminadosProductos(getDeletedProductos());
+    }
+  }, [vistaTab]);
+
+  const solicitarEliminarRecepcion = (rec) => {
+    setRecepcionAEliminar(rec);
+    setMotivoEliminacionRec('');
+    setRevertirStockAlEliminar(false);
+  };
+
+  const confirmarEliminarRecepcion = async () => {
+    if (!recepcionAEliminar) return;
+    setProcesandoElimRec(true);
+    try {
+      let stockRevertido = false;
+      if (revertirStockAlEliminar && Array.isArray(recepcionAEliminar.items)) {
+        const ahoraISO = new Date().toISOString();
+        for (const it of recepcionAEliminar.items) {
+          const cant = parseInt(it.cantidad_recibida, 10) || 0;
+          if (!it.id || cant <= 0) continue;
+          const prodActual = productos.find((p) => String(p.id) === String(it.id));
+          if (!prodActual) continue;
+          const stockActual = parseInt(prodActual.stock, 10) || 0;
+          const nuevoStock = Math.max(0, stockActual - cant);
+          const { error: errUpd } = await supabase
+            .from('productos')
+            .update({ stock: nuevoStock, updated_at: ahoraISO })
+            .eq('id', it.id);
+          if (errUpd) {
+            throw new Error(`No se pudo ajustar stock de ${it.codigo_corto}: ${errUpd.message}`);
+          }
+        }
+        stockRevertido = true;
+        invalidateCatalogoCache();
+        await recargarCatalogoLocal(true);
+        if (typeof cargarInventario === 'function') {
+          await cargarInventario();
+        }
+      }
+
+      const actualizados = recordDeletedRecepcion(recepcionAEliminar, {
+        motivo: motivoEliminacionRec,
+        stockRevertido,
+      });
+      setEliminadosRecepciones(actualizados);
+      setHistorialRecepciones((prev) => prev.filter((r) => r.id !== recepcionAEliminar.id));
+      setRecepcionAEliminar(null);
+      setRecepcionDetalleModal(null);
+      mostrarToast(
+        stockRevertido
+          ? 'Entrada movida a Eliminados y stock descontado del inventario.'
+          : 'Entrada movida al registro de Eliminados.',
+        'warning'
+      );
+    } catch (err) {
+      mostrarToast('Error al eliminar recepción: ' + err.message, 'error');
+    } finally {
+      setProcesandoElimRec(false);
+    }
+  };
+
+  const restaurarRecepcionEliminada = (rec) => {
+    if (!rec) return;
+    const { audit_id, tipo_audit, eliminado_en, motivo_eliminacion, stock_revertido, ...limpia } = rec;
+    setHistorialRecepciones((prev) => [
+      { ...limpia, id: limpia.id || `REC-${Date.now()}` },
+      ...prev.filter((r) => r.id !== limpia.id),
+    ]);
+    setEliminadosRecepciones(removeDeletedRecepcion(audit_id));
+    mostrarToast(
+      rec.stock_revertido
+        ? 'Registro restaurado a Entradas (nota: su stock había sido revertido anteriormente).'
+        : 'Entrada restaurada al histórico activo.',
+      'success'
+    );
+  };
+
+  const totalEliminadosMercancia = eliminadosRecepciones.length + eliminadosProductos.length;
+
+  const registrosHistoricoFiltrados = useMemo(() => {
+    const entradasActivas = historialRecepciones.map((r) => ({
+      ...r,
+      audit_id: r.id,
+      tipo_audit: 'entrada_activa',
+      fecha_orden: r.fechaHoraRegistro || r.fecha || 0,
+    }));
+
+    let base = [];
+    if (subTabHistorico === 'entradas') {
+      base = entradasActivas;
+    } else if (subTabHistorico === 'eliminados') {
+      base = [...eliminadosRecepciones, ...eliminadosProductos];
+    } else {
+      base = [...entradasActivas, ...eliminadosRecepciones, ...eliminadosProductos];
+    }
+
+    const ahora = new Date();
+    const term = busquedaHist.toLowerCase().trim();
+
+    return base
+      .filter((item) => {
+        if (term) {
+          if (item.tipo_audit === 'producto_eliminado') {
+            const matchProd =
+              (item.codigo_corto || '').toLowerCase().includes(term) ||
+              (item.referencia || '').toLowerCase().includes(term) ||
+              (item.descripcion || '').toLowerCase().includes(term) ||
+              (item.marca || '').toLowerCase().includes(term) ||
+              (item.modelo_vehiculo || '').toLowerCase().includes(term) ||
+              (item.motivo_eliminacion || '').toLowerCase().includes(term);
+            if (!matchProd) return false;
+          } else {
+            const matchItems = (item.items || []).some(
+              (it) =>
+                (it.codigo_corto || '').toLowerCase().includes(term) ||
+                (it.descripcion || '').toLowerCase().includes(term) ||
+                (it.referencia || '').toLowerCase().includes(term)
+            );
+            const matchRec =
+              (item.proveedor || '').toLowerCase().includes(term) ||
+              (item.notas || '').toLowerCase().includes(term) ||
+              (item.motivo_eliminacion || '').toLowerCase().includes(term) ||
+              matchItems;
+            if (!matchRec) return false;
+          }
+        }
+
+        if (filtroFechaHist === 'todas') return true;
+        const fechaRaw = item.eliminado_en || item.fechaHoraRegistro || item.fecha;
+        if (!fechaRaw) return true;
+        const d = new Date(fechaRaw);
+        if (isNaN(d.getTime())) return true;
+
+        if (filtroFechaHist === 'hoy') {
+          return (
+            d.getDate() === ahora.getDate() &&
+            d.getMonth() === ahora.getMonth() &&
+            d.getFullYear() === ahora.getFullYear()
+          );
+        }
+        if (filtroFechaHist === 'semana') {
+          const hace7 = new Date();
+          hace7.setDate(ahora.getDate() - 7);
+          return d >= hace7;
+        }
+        if (filtroFechaHist === 'mes') {
+          return d.getMonth() === ahora.getMonth() && d.getFullYear() === ahora.getFullYear();
+        }
+        return true;
+      })
+      .sort(
+        (a, b) =>
+          new Date(b.eliminado_en || b.fecha_orden || b.fechaHoraRegistro || b.fecha || 0) -
+          new Date(a.eliminado_en || a.fecha_orden || a.fechaHoraRegistro || a.fecha || 0)
+      );
+  }, [
+    historialRecepciones,
+    eliminadosRecepciones,
+    eliminadosProductos,
+    subTabHistorico,
+    busquedaHist,
+    filtroFechaHist,
+  ]);
+
+  const totalHistItems = registrosHistoricoFiltrados.length;
+  const totalPaginasHist = Math.max(1, Math.ceil(totalHistItems / porPaginaHist));
+  const registrosHistPaginados = registrosHistoricoFiltrados.slice(
+    (paginaHist - 1) * porPaginaHist,
+    paginaHist * porPaginaHist
+  );
+
+  const resumenHistKpi = useMemo(() => {
+    const totalUnidades = historialRecepciones.reduce(
+      (acc, r) => acc + (parseInt(r.total_piezas, 10) || 0),
+      0
+    );
+    const totalUsd = historialRecepciones.reduce(
+      (acc, r) => acc + (parseFloat(r.total_costo_usd) || 0),
+      0
+    );
+    return { totalUnidades, totalUsd };
   }, [historialRecepciones]);
 
   const agregarRenglon = () => {
@@ -452,26 +665,1047 @@ export default function ModuloIngresoMercancia({
         </div>
 
         <div className="flex items-center gap-2">
-          {historialRecepciones.length > 0 && (
+          {vistaTab === 'nueva' && (
             <button
               type="button"
-              onClick={() => setVerHistorial(true)}
+              onClick={solicitarResetear}
               className="min-h-[38px] px-3 py-1.5 btn-secondary text-xs inline-flex items-center gap-1.5"
             >
-              <History className="w-3.5 h-3.5" />
-              <span>Historial ({historialRecepciones.length})</span>
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Resetear</span>
             </button>
           )}
+        </div>
+      </div>
+
+      {/* Tabs principales: Nueva Recepción vs Histórico y Eliminados */}
+      <div className="surface-card p-1.5">
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+        </div>
+      </div>
+        </>
+      ) : (
+        <div className="space-y-4">
+          {/* KPIs Histórico */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+            <div className="surface-card p-4 sm:p-5 flex items-center justify-between gap-3">
+              <div>
+                <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                  Entradas activas ({resumenHistKpi.totalUnidades} un.)
+                </span>
+                <div className="font-heading text-2xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">
+                  {historialRecepciones.length}
+                </div>
+              </div>
+              <div className="w-10 h-10 rounded-xl bg-slate-100 dark:bg-white/[0.06] text-slate-600 dark:text-slate-300 flex items-center justify-center shrink-0">
+                <Boxes className="w-5 h-5" />
+              </div>
+            </div>
+
+            <div className="surface-card p-4 sm:p-5 flex items-center justify-between gap-3 border-l-4 border-l-emerald-600">
+              <div>
+                <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                  Inversión en compras (USD)
+                </span>
+                <div className="font-heading text-2xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">
+                  {formatUSD(resumenHistKpi.totalUsd)}
+                </div>
+              </div>
+              <div className="w-10 h-10 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                <DollarSign className="w-5 h-5" />
+              </div>
+            </div>
+
+            <div className="surface-card p-4 sm:p-5 flex items-center justify-between gap-3 border-l-4 border-l-rose-600">
+              <div>
+                <span className="text-xs font-semibold text-rose-700 dark:text-rose-400">
+                  Eliminados / Anulados
+                </span>
+                <div className="font-heading text-2xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">
+                  {totalEliminadosMercancia}
+                </div>
+              </div>
+              <div className="w-10 h-10 rounded-xl bg-rose-50 dark:bg-rose-500/15 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+                <Archive className="w-5 h-5" />
+              </div>
+            </div>
+          </div>
+
+          {/* Barra de subfiltros, búsqueda y fecha */}
+          <div className="surface-card p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                {[
+                  {
+                    id: 'todo',
+                    label: `Todo (${historialRecepciones.length + totalEliminadosMercancia})`,
+                  },
+                  { id: 'entradas', label: `Entradas (${historialRecepciones.length})` },
+                  { id: 'eliminados', label: `Eliminados (${totalEliminadosMercancia})` },
+                ].map((sub) => (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    onClick={() => {
+                      setSubTabHistorico(sub.id);
+                      setPaginaHist(1);
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors ${
+                      subTabHistorico === sub.id
+                        ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900'
+                        : 'bg-slate-100 dark:bg-white/[0.06] text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-white/10'
+                    }`}
+                  >
+                    {sub.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-2">
+                {subTabHistorico === 'entradas' && historialRecepciones.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmState({ type: 'clearHistory' })}
+                    className="px-3 py-1.5 rounded-lg text-xs font-semibold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-500/10 hover:bg-rose-100 cursor-pointer"
+                  >
+                    Archivar todo en Eliminados
+                  </button>
+                )}
+                {subTabHistorico === 'eliminados' && totalEliminadosMercancia > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmState({ type: 'clearDeleted' })}
+                    className="px-3 py-1.5 rounded-lg text-xs font-semibold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-500/10 hover:bg-rose-100 cursor-pointer"
+                  >
+                    Vaciar eliminados
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-col md:flex-row gap-3">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  autoComplete="off"
+                  value={busquedaHist}
+                  onChange={(e) => {
+                    setBusquedaHist(e.target.value);
+                    setPaginaHist(1);
+                  }}
+                  placeholder="Buscar por proveedor, código de repuesto, descripción o motivo..."
+                  className="input-field h-10 pl-10 pr-4 font-medium"
+                />
+              </div>
+
+              <div className="flex items-center gap-1 overflow-x-auto no-scrollbar bg-slate-100 dark:bg-[#090d16] p-1 rounded-xl border border-slate-200 dark:border-white/[0.08]">
+                {[
+                  { id: 'todas', label: 'Todas' },
+                  { id: 'hoy', label: 'Hoy' },
+                  { id: 'semana', label: 'Últimos 7 días' },
+                  { id: 'mes', label: 'Este mes' },
+                ].map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => {
+                      setFiltroFechaHist(f.id);
+                      setPaginaHist(1);
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all cursor-pointer ${
+                      filtroFechaHist === f.id
+                        ? 'bg-red-600 text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Lista escritorio (tabla) + tarjetas móvil */}
+          <div className="surface-card overflow-hidden">
+            {registrosHistPaginados.length === 0 ? (
+              <div className="py-16 px-4 text-center text-sm text-slate-500 dark:text-slate-400">
+                No hay registros en este filtro todavía.
+              </div>
+            ) : (
+              <>
+                <div className="hidden lg:block overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="bg-slate-50 dark:bg-[#090d16] border-b border-slate-200 dark:border-white/[0.08] text-[11px] font-semibold uppercase text-slate-500">
+                      <tr>
+                        <th className="py-3 px-4">Tipo</th>
+                        <th className="py-3 px-4">Fecha</th>
+                        <th className="py-3 px-4">Detalle / Proveedor / Repuesto</th>
+                        <th className="py-3 px-3 text-center">Cant.</th>
+                        <th className="py-3 px-4 text-right">Monto / Precio</th>
+                        <th className="py-3 px-4 text-center">Acciones</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-white/[0.06]">
+                      {registrosHistPaginados.map((reg) => {
+                        const esProductoElim = reg.tipo_audit === 'producto_eliminado';
+                        const esRecepElim = reg.tipo_audit === 'recepcion_eliminada';
+                        return (
+                          <tr
+                            key={reg.audit_id}
+                            className="hover:bg-slate-50/70 dark:hover:bg-white/[0.02]"
+                          >
+                            <td className="py-3 px-4 whitespace-nowrap">
+                              {esProductoElim ? (
+                                <span className="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                                  Repuesto eliminado
+                                </span>
+                              ) : esRecepElim ? (
+                                <div className="space-y-1">
+                                  <span className="inline-block px-2 py-0.5 rounded-md text-[10px] font-bold uppercase bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300">
+                                    Entrada eliminada
+                                  </span>
+                                  {reg.stock_revertido && (
+                                    <span className="block text-[10px] font-semibold text-slate-500">
+                                      Stock revertido
+                                    </span>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                                  Entrada activa
+                                </span>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4 font-mono whitespace-nowrap text-slate-600 dark:text-slate-300">
+                              <div>{formatDate(reg.fechaHoraRegistro || reg.fecha || reg.eliminado_en)}</div>
+                              {(esRecepElim || esProductoElim) && reg.eliminado_en && (
+                                <div className="text-[11px] text-rose-600 dark:text-rose-400">
+                                  Elim: {formatDate(reg.eliminado_en)}
+                                </div>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4">
+                              {esProductoElim ? (
+                                <div>
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="font-mono font-bold text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-500/15 px-1.5 py-0.5 rounded">
+                                      {reg.codigo_corto}
+                                    </span>
+                                    <span className="font-semibold text-slate-900 dark:text-white uppercase">
+                                      {reg.descripcion}
+                                    </span>
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                                    {reg.marca} · {reg.modelo_vehiculo} · {reg.motivo_eliminacion}
+                                  </div>
+                                </div>
+                              ) : (
+                                <div>
+                                  <div className="font-semibold uppercase text-slate-900 dark:text-white">
+                                    {reg.proveedor}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate max-w-md">
+                                    {reg.total_renglones} producto(s)
+                                    {reg.notas ? ` · ${reg.notas}` : ''}
+                                  </div>
+                                  {esRecepElim && reg.motivo_eliminacion && (
+                                    <div className="text-[11px] text-amber-700 dark:text-amber-300 mt-0.5">
+                                      Motivo: {reg.motivo_eliminacion}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-3 text-center font-mono font-bold">
+                              {esProductoElim ? (
+                                <span className="text-slate-600 dark:text-slate-300">
+                                  Stock: {reg.stock_al_eliminar}
+                                </span>
+                              ) : (
+                                <span
+                                  className={
+                                    esRecepElim
+                                      ? 'text-rose-600 dark:text-rose-400'
+                                      : 'text-emerald-700 dark:text-emerald-400'
+                                  }
+                                >
+                                  +{reg.total_piezas}
+                                </span>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4 text-right font-mono font-bold whitespace-nowrap">
+                              {esProductoElim ? (
+                                <div>
+                                  <div className="text-slate-900 dark:text-white">
+                                    {formatUSD(reg.precio_detal_usd || 0)}
+                                  </div>
+                                  <div className="text-[11px] font-normal text-slate-500">
+                                    Costo: {formatUSD(reg.costo_usd || 0)}
+                                  </div>
+                                </div>
+                              ) : (
+                                formatUSD(reg.total_costo_usd || 0)
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4 text-center whitespace-nowrap">
+                              {esProductoElim ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEliminadosProductos(removeDeletedProducto(reg.audit_id));
+                                    mostrarToast('Registro de repuesto quitado del historial.', 'success');
+                                  }}
+                                  aria-label="Quitar del historial"
+                                  title="Quitar registro"
+                                  className="w-9 h-9 bg-rose-50 hover:bg-rose-100 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 rounded-xl inline-flex items-center justify-center cursor-pointer"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              ) : esRecepElim ? (
+                                <div className="flex items-center justify-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setRecepcionDetalleModal(reg)}
+                                    className="px-2.5 py-1.5 btn-secondary text-xs inline-flex items-center gap-1"
+                                  >
+                                    <Eye className="w-3.5 h-3.5" />
+                                    <span>Ver</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => restaurarRecepcionEliminada(reg)}
+                                    className="px-2.5 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <RotateCcw className="w-3.5 h-3.5" />
+                                    <span>Restaurar</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEliminadosRecepciones(removeDeletedRecepcion(reg.audit_id));
+                                      mostrarToast('Eliminado definitivo de la papelera.', 'success');
+                                    }}
+                                    aria-label="Borrar definitivo"
+                                    className="w-9 h-9 bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 rounded-xl inline-flex items-center justify-center cursor-pointer"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </div>
+                              ) : (
+                                <div className="flex items-center justify-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setRecepcionDetalleModal(reg)}
+                                    className="px-2.5 py-1.5 btn-secondary text-xs inline-flex items-center gap-1"
+                                  >
+                                    <Eye className="w-3.5 h-3.5" />
+                                    <span>Detalle</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => solicitarEliminarRecepcion(reg)}
+                                    aria-label="Eliminar recepción"
+                                    title="Eliminar / Anular recepción"
+                                    className="w-9 h-9 bg-rose-50 hover:bg-rose-100 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 rounded-xl inline-flex items-center justify-center cursor-pointer"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Cards Teléfono / Tablet */}
+                <div className="lg:hidden p-3 grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {registrosHistPaginados.map((reg) => {
+                    const esProductoElim = reg.tipo_audit === 'producto_eliminado';
+                    const esRecepElim = reg.tipo_audit === 'recepcion_eliminada';
+                    return (
+                      <div key={reg.audit_id} className="surface-muted p-4 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase ${
+                              esProductoElim
+                                ? 'bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                : esRecepElim
+                                  ? 'bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                  : 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            }`}
+                          >
+                            {esProductoElim
+                              ? 'Repuesto eliminado'
+                              : esRecepElim
+                                ? 'Entrada eliminada'
+                                : 'Entrada activa'}
+                          </span>
+                          <span className="text-[11px] font-mono text-slate-500">
+                            {formatDate(reg.eliminado_en || reg.fechaHoraRegistro || reg.fecha)}
+                          </span>
+                        </div>
+
+                        {esProductoElim ? (
+                          <div>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-mono font-bold text-xs text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-500/15 px-1.5 py-0.5 rounded">
+                                {reg.codigo_corto}
+                              </span>
+                              <span className="text-xs font-semibold text-slate-900 dark:text-white uppercase">
+                                {reg.descripcion}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-500 mt-1">
+                              Stock al eliminar: {reg.stock_al_eliminar} · Venta:{' '}
+                              {formatUSD(reg.precio_detal_usd || 0)}
+                            </p>
+                          </div>
+                        ) : (
+                          <div>
+                            <p className="font-semibold text-sm uppercase text-slate-900 dark:text-white">
+                              {reg.proveedor}
+                            </p>
+                            <p className="text-xs text-slate-500 dark:text-slate-400">
+                              {reg.total_renglones} producto(s) · +{reg.total_piezas} un. ·{' '}
+                              <strong className="font-mono text-slate-900 dark:text-white">
+                                {formatUSD(reg.total_costo_usd || 0)}
+                              </strong>
+                            </p>
+                            {esRecepElim && reg.motivo_eliminacion && (
+                              <p className="text-[11px] text-amber-700 dark:text-amber-300 mt-1">
+                                Motivo: {reg.motivo_eliminacion}
+                              </p>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center justify-end gap-1.5 pt-2 border-t border-slate-200/70 dark:border-white/[0.06]">
+                          {esProductoElim ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEliminadosProductos(removeDeletedProducto(reg.audit_id));
+                                mostrarToast('Registro quitado.', 'success');
+                              }}
+                              className="px-3 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-xs font-semibold cursor-pointer"
+                            >
+                              Quitar
+                            </button>
+                          ) : esRecepElim ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setRecepcionDetalleModal(reg)}
+                                className="px-3 py-1.5 btn-secondary text-xs"
+                              >
+                                Ver
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => restaurarRecepcionEliminada(reg)}
+                                className="px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-xs font-semibold cursor-pointer"
+                              >
+                                Restaurar
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEliminadosRecepciones(removeDeletedRecepcion(reg.audit_id));
+                                  mostrarToast('Eliminado definitivo.', 'success');
+                                }}
+                                className="px-2.5 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-xs font-semibold cursor-pointer"
+                              >
+                                Borrar
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setRecepcionDetalleModal(reg)}
+                                className="px-3 py-1.5 btn-secondary text-xs"
+                              >
+                                Ver detalle
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => solicitarEliminarRecepcion(reg)}
+                                className="px-3 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-xs font-semibold cursor-pointer"
+                              >
+                                Eliminar
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </div>
+
+          <PaginationBar
+            paginaActual={paginaHist}
+            totalPaginas={totalPaginasHist}
+            totalItems={totalHistItems}
+            itemsPorPagina={porPaginaHist}
+            onChangePagina={setPaginaHist}
+            onChangeItemsPorPagina={setPorPaginaHist}
+            opcionesItemsPorPagina={[10, 25, 50]}
+            etiquetaItem="registros"
+          />
+        </div>
+      )}
+
+      {/* Tabs principales: Nueva Recepción vs Histórico y Eliminados */}
+      <div className="surface-card p-1.5">
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
           <button
             type="button"
-            onClick={solicitarResetear}
-            className="min-h-[38px] px-3 py-1.5 btn-secondary text-xs inline-flex items-center gap-1.5"
+            onClick={() => setVistaTab('nueva')}
+            className={`px-3.5 py-2.5 rounded-xl font-semibold text-xs flex items-center gap-2 whitespace-nowrap shrink-0 transition-all cursor-pointer ${
+              vistaTab === 'nueva'
+                ? 'bg-red-600 text-white shadow-sm'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-white/[0.04]'
+            }`}
           >
-            <RotateCcw className="w-3.5 h-3.5" />
-            <span>Resetear</span>
+            <PlusCircle className="w-4 h-4 shrink-0" />
+            <span>Nueva recepción</span>
+            {renglones.length > 0 && (
+              <span
+                className={`text-[11px] font-mono px-2 py-0.5 rounded-full ${
+                  vistaTab === 'nueva'
+                    ? 'bg-black/20 text-white'
+                    : 'bg-slate-100 dark:bg-white/10 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                {renglones.length}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setVistaTab('historico')}
+            className={`px-3.5 py-2.5 rounded-xl font-semibold text-xs flex items-center gap-2 whitespace-nowrap shrink-0 transition-all cursor-pointer ${
+              vistaTab === 'historico'
+                ? 'bg-red-600 text-white shadow-sm'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-white/[0.04]'
+            }`}
+          >
+            <History className="w-4 h-4 shrink-0" />
+            <span>Histórico y Eliminados</span>
+            <span
+              className={`text-[11px] font-mono px-2 py-0.5 rounded-full ${
+                vistaTab === 'historico'
+                  ? 'bg-black/20 text-white'
+                  : 'bg-slate-100 dark:bg-white/10 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              {historialRecepciones.length + totalEliminadosMercancia}
+            </span>
           </button>
         </div>
       </div>
+        </>
+      ) : (
+        <div className="space-y-4">
+          {/* KPIs Histórico */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+            <div className="surface-card p-4 sm:p-5 flex items-center justify-between gap-3">
+              <div>
+                <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                  Entradas activas ({resumenHistKpi.totalUnidades} un.)
+                </span>
+                <div className="font-heading text-2xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">
+                  {historialRecepciones.length}
+                </div>
+              </div>
+              <div className="w-10 h-10 rounded-xl bg-slate-100 dark:bg-white/[0.06] text-slate-600 dark:text-slate-300 flex items-center justify-center shrink-0">
+                <Boxes className="w-5 h-5" />
+              </div>
+            </div>
+
+      {vistaTab === 'nueva' ? (
+        <>
+
+            <div className="surface-card p-4 sm:p-5 flex items-center justify-between gap-3 border-l-4 border-l-emerald-600">
+              <div>
+                <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                  Inversión en compras (USD)
+                </span>
+                <div className="font-heading text-2xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">
+                  {formatUSD(resumenHistKpi.totalUsd)}
+                </div>
+              </div>
+              <div className="w-10 h-10 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                <DollarSign className="w-5 h-5" />
+              </div>
+            </div>
+
+            <div className="surface-card p-4 sm:p-5 flex items-center justify-between gap-3 border-l-4 border-l-rose-600">
+              <div>
+                <span className="text-xs font-semibold text-rose-700 dark:text-rose-400">
+                  Eliminados / Anulados
+                </span>
+                <div className="font-heading text-2xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">
+                  {totalEliminadosMercancia}
+                </div>
+              </div>
+              <div className="w-10 h-10 rounded-xl bg-rose-50 dark:bg-rose-500/15 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+                <Archive className="w-5 h-5" />
+              </div>
+            </div>
+          </div>
+
+          {/* Barra de subfiltros, búsqueda y fecha */}
+          <div className="surface-card p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                {[
+                  {
+                    id: 'todo',
+                    label: `Todo (${historialRecepciones.length + totalEliminadosMercancia})`,
+                  },
+                  { id: 'entradas', label: `Entradas (${historialRecepciones.length})` },
+                  { id: 'eliminados', label: `Eliminados (${totalEliminadosMercancia})` },
+                ].map((sub) => (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    onClick={() => {
+                      setSubTabHistorico(sub.id);
+                      setPaginaHist(1);
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors ${
+                      subTabHistorico === sub.id
+                        ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900'
+                        : 'bg-slate-100 dark:bg-white/[0.06] text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-white/10'
+                    }`}
+                  >
+                    {sub.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-2">
+                {subTabHistorico === 'entradas' && historialRecepciones.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmState({ type: 'clearHistory' })}
+                    className="px-3 py-1.5 rounded-lg text-xs font-semibold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-500/10 hover:bg-rose-100 cursor-pointer"
+                  >
+                    Archivar todo en Eliminados
+                  </button>
+                )}
+                {subTabHistorico === 'eliminados' && totalEliminadosMercancia > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmState({ type: 'clearDeleted' })}
+                    className="px-3 py-1.5 rounded-lg text-xs font-semibold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-500/10 hover:bg-rose-100 cursor-pointer"
+                  >
+                    Vaciar eliminados
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-col md:flex-row gap-3">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  autoComplete="off"
+                  value={busquedaHist}
+                  onChange={(e) => {
+                    setBusquedaHist(e.target.value);
+                    setPaginaHist(1);
+                  }}
+                  placeholder="Buscar por proveedor, código de repuesto, descripción o motivo..."
+                  className="input-field h-10 pl-10 pr-4 font-medium"
+                />
+              </div>
+
+              <div className="flex items-center gap-1 overflow-x-auto no-scrollbar bg-slate-100 dark:bg-[#090d16] p-1 rounded-xl border border-slate-200 dark:border-white/[0.08]">
+                {[
+                  { id: 'todas', label: 'Todas' },
+                  { id: 'hoy', label: 'Hoy' },
+                  { id: 'semana', label: 'Últimos 7 días' },
+                  { id: 'mes', label: 'Este mes' },
+                ].map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => {
+                      setFiltroFechaHist(f.id);
+                      setPaginaHist(1);
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all cursor-pointer ${
+                      filtroFechaHist === f.id
+                        ? 'bg-red-600 text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Lista escritorio (tabla) + tarjetas móvil */}
+          <div className="surface-card overflow-hidden">
+            {registrosHistPaginados.length === 0 ? (
+              <div className="py-16 px-4 text-center text-sm text-slate-500 dark:text-slate-400">
+                No hay registros en este filtro todavía.
+              </div>
+            ) : (
+              <>
+                <div className="hidden lg:block overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="bg-slate-50 dark:bg-[#090d16] border-b border-slate-200 dark:border-white/[0.08] text-[11px] font-semibold uppercase text-slate-500">
+                      <tr>
+                        <th className="py-3 px-4">Tipo</th>
+                        <th className="py-3 px-4">Fecha</th>
+                        <th className="py-3 px-4">Detalle / Proveedor / Repuesto</th>
+                        <th className="py-3 px-3 text-center">Cant.</th>
+                        <th className="py-3 px-4 text-right">Monto / Precio</th>
+                        <th className="py-3 px-4 text-center">Acciones</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-white/[0.06]">
+                      {registrosHistPaginados.map((reg) => {
+                        const esProductoElim = reg.tipo_audit === 'producto_eliminado';
+                        const esRecepElim = reg.tipo_audit === 'recepcion_eliminada';
+                        return (
+                          <tr
+                            key={reg.audit_id}
+                            className="hover:bg-slate-50/70 dark:hover:bg-white/[0.02]"
+                          >
+                            <td className="py-3 px-4 whitespace-nowrap">
+                              {esProductoElim ? (
+                                <span className="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                                  Repuesto eliminado
+                                </span>
+                              ) : esRecepElim ? (
+                                <div className="space-y-1">
+                                  <span className="inline-block px-2 py-0.5 rounded-md text-[10px] font-bold uppercase bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300">
+                                    Entrada eliminada
+                                  </span>
+                                  {reg.stock_revertido && (
+                                    <span className="block text-[10px] font-semibold text-slate-500">
+                                      Stock revertido
+                                    </span>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                                  Entrada activa
+                                </span>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4 font-mono whitespace-nowrap text-slate-600 dark:text-slate-300">
+                              <div>{formatDate(reg.fechaHoraRegistro || reg.fecha || reg.eliminado_en)}</div>
+                              {(esRecepElim || esProductoElim) && reg.eliminado_en && (
+                                <div className="text-[11px] text-rose-600 dark:text-rose-400">
+                                  Elim: {formatDate(reg.eliminado_en)}
+                                </div>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4">
+                              {esProductoElim ? (
+                                <div>
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="font-mono font-bold text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-500/15 px-1.5 py-0.5 rounded">
+                                      {reg.codigo_corto}
+                                    </span>
+                                    <span className="font-semibold text-slate-900 dark:text-white uppercase">
+                                      {reg.descripcion}
+                                    </span>
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                                    {reg.marca} · {reg.modelo_vehiculo} · {reg.motivo_eliminacion}
+                                  </div>
+                                </div>
+                              ) : (
+                                <div>
+                                  <div className="font-semibold uppercase text-slate-900 dark:text-white">
+                                    {reg.proveedor}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate max-w-md">
+                                    {reg.total_renglones} producto(s)
+                                    {reg.notas ? ` · ${reg.notas}` : ''}
+                                  </div>
+                                  {esRecepElim && reg.motivo_eliminacion && (
+                                    <div className="text-[11px] text-amber-700 dark:text-amber-300 mt-0.5">
+                                      Motivo: {reg.motivo_eliminacion}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-3 text-center font-mono font-bold">
+                              {esProductoElim ? (
+                                <span className="text-slate-600 dark:text-slate-300">
+                                  Stock: {reg.stock_al_eliminar}
+                                </span>
+                              ) : (
+                                <span
+                                  className={
+                                    esRecepElim
+                                      ? 'text-rose-600 dark:text-rose-400'
+                                      : 'text-emerald-700 dark:text-emerald-400'
+                                  }
+                                >
+                                  +{reg.total_piezas}
+                                </span>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4 text-right font-mono font-bold whitespace-nowrap">
+                              {esProductoElim ? (
+                                <div>
+                                  <div className="text-slate-900 dark:text-white">
+                                    {formatUSD(reg.precio_detal_usd || 0)}
+                                  </div>
+                                  <div className="text-[11px] font-normal text-slate-500">
+                                    Costo: {formatUSD(reg.costo_usd || 0)}
+                                  </div>
+                                </div>
+                              ) : (
+                                formatUSD(reg.total_costo_usd || 0)
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4 text-center whitespace-nowrap">
+                              {esProductoElim ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEliminadosProductos(removeDeletedProducto(reg.audit_id));
+                                    mostrarToast('Registro de repuesto quitado del historial.', 'success');
+                                  }}
+                                  aria-label="Quitar del historial"
+                                  title="Quitar registro"
+                                  className="w-9 h-9 bg-rose-50 hover:bg-rose-100 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 rounded-xl inline-flex items-center justify-center cursor-pointer"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              ) : esRecepElim ? (
+                                <div className="flex items-center justify-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setRecepcionDetalleModal(reg)}
+                                    className="px-2.5 py-1.5 btn-secondary text-xs inline-flex items-center gap-1"
+                                  >
+                                    <Eye className="w-3.5 h-3.5" />
+                                    <span>Ver</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => restaurarRecepcionEliminada(reg)}
+                                    className="px-2.5 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <RotateCcw className="w-3.5 h-3.5" />
+                                    <span>Restaurar</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEliminadosRecepciones(removeDeletedRecepcion(reg.audit_id));
+                                      mostrarToast('Eliminado definitivo de la papelera.', 'success');
+                                    }}
+                                    aria-label="Borrar definitivo"
+                                    className="w-9 h-9 bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 rounded-xl inline-flex items-center justify-center cursor-pointer"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </div>
+                              ) : (
+                                <div className="flex items-center justify-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setRecepcionDetalleModal(reg)}
+                                    className="px-2.5 py-1.5 btn-secondary text-xs inline-flex items-center gap-1"
+                                  >
+                                    <Eye className="w-3.5 h-3.5" />
+                                    <span>Detalle</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => solicitarEliminarRecepcion(reg)}
+                                    aria-label="Eliminar recepción"
+                                    title="Eliminar / Anular recepción"
+                                    className="w-9 h-9 bg-rose-50 hover:bg-rose-100 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 rounded-xl inline-flex items-center justify-center cursor-pointer"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Cards Teléfono / Tablet */}
+                <div className="lg:hidden p-3 grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {registrosHistPaginados.map((reg) => {
+                    const esProductoElim = reg.tipo_audit === 'producto_eliminado';
+                    const esRecepElim = reg.tipo_audit === 'recepcion_eliminada';
+                    return (
+                      <div key={reg.audit_id} className="surface-muted p-4 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase ${
+                              esProductoElim
+                                ? 'bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                : esRecepElim
+                                  ? 'bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                  : 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            }`}
+                          >
+                            {esProductoElim
+                              ? 'Repuesto eliminado'
+                              : esRecepElim
+                                ? 'Entrada eliminada'
+                                : 'Entrada activa'}
+                          </span>
+                          <span className="text-[11px] font-mono text-slate-500">
+                            {formatDate(reg.eliminado_en || reg.fechaHoraRegistro || reg.fecha)}
+                          </span>
+                        </div>
+
+                        {esProductoElim ? (
+                          <div>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-mono font-bold text-xs text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-500/15 px-1.5 py-0.5 rounded">
+                                {reg.codigo_corto}
+                              </span>
+                              <span className="text-xs font-semibold text-slate-900 dark:text-white uppercase">
+                                {reg.descripcion}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-500 mt-1">
+                              Stock al eliminar: {reg.stock_al_eliminar} · Venta:{' '}
+                              {formatUSD(reg.precio_detal_usd || 0)}
+                            </p>
+                          </div>
+                        ) : (
+                          <div>
+                            <p className="font-semibold text-sm uppercase text-slate-900 dark:text-white">
+                              {reg.proveedor}
+                            </p>
+                            <p className="text-xs text-slate-500 dark:text-slate-400">
+                              {reg.total_renglones} producto(s) · +{reg.total_piezas} un. ·{' '}
+                              <strong className="font-mono text-slate-900 dark:text-white">
+                                {formatUSD(reg.total_costo_usd || 0)}
+                              </strong>
+                            </p>
+                            {esRecepElim && reg.motivo_eliminacion && (
+                              <p className="text-[11px] text-amber-700 dark:text-amber-300 mt-1">
+                                Motivo: {reg.motivo_eliminacion}
+                              </p>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center justify-end gap-1.5 pt-2 border-t border-slate-200/70 dark:border-white/[0.06]">
+                          {esProductoElim ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEliminadosProductos(removeDeletedProducto(reg.audit_id));
+                                mostrarToast('Registro quitado.', 'success');
+                              }}
+                              className="px-3 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-xs font-semibold cursor-pointer"
+                            >
+                              Quitar
+                            </button>
+                          ) : esRecepElim ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setRecepcionDetalleModal(reg)}
+                                className="px-3 py-1.5 btn-secondary text-xs"
+                              >
+                                Ver
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => restaurarRecepcionEliminada(reg)}
+                                className="px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-xs font-semibold cursor-pointer"
+                              >
+                                Restaurar
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEliminadosRecepciones(removeDeletedRecepcion(reg.audit_id));
+                                  mostrarToast('Eliminado definitivo.', 'success');
+                                }}
+                                className="px-2.5 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-xs font-semibold cursor-pointer"
+                              >
+                                Borrar
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setRecepcionDetalleModal(reg)}
+                                className="px-3 py-1.5 btn-secondary text-xs"
+                              >
+                                Ver detalle
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => solicitarEliminarRecepcion(reg)}
+                                className="px-3 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-xs font-semibold cursor-pointer"
+                              >
+                                Eliminar
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </div>
+
+          <PaginationBar
+            paginaActual={paginaHist}
+            totalPaginas={totalPaginasHist}
+            totalItems={totalHistItems}
+            itemsPorPagina={porPaginaHist}
+            onChangePagina={setPaginaHist}
+            onChangeItemsPorPagina={setPorPaginaHist}
+            opcionesItemsPorPagina={[10, 25, 50]}
+            etiquetaItem="registros"
+          />
+        </div>
+      )}
+
+      {vistaTab === 'nueva' ? (
+        <>
 
       {/* Banner de éxito */}
       {notificacionExito && (
@@ -538,6 +1772,489 @@ export default function ModuloIngresoMercancia({
           </div>
         </div>
       </div>
+        </>
+      ) : (
+        <div className="space-y-4">
+          {/* KPIs Histórico */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+            <div className="surface-card p-4 sm:p-5 flex items-center justify-between gap-3">
+              <div>
+                <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                  Entradas activas ({resumenHistKpi.totalUnidades} un.)
+                </span>
+                <div className="font-heading text-2xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">
+                  {historialRecepciones.length}
+                </div>
+              </div>
+              <div className="w-10 h-10 rounded-xl bg-slate-100 dark:bg-white/[0.06] text-slate-600 dark:text-slate-300 flex items-center justify-center shrink-0">
+                <Boxes className="w-5 h-5" />
+              </div>
+            </div>
+
+            <div className="surface-card p-4 sm:p-5 flex items-center justify-between gap-3 border-l-4 border-l-emerald-600">
+              <div>
+                <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                  Inversión en compras (USD)
+                </span>
+                <div className="font-heading text-2xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">
+                  {formatUSD(resumenHistKpi.totalUsd)}
+                </div>
+              </div>
+              <div className="w-10 h-10 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                <DollarSign className="w-5 h-5" />
+              </div>
+            </div>
+
+            <div className="surface-card p-4 sm:p-5 flex items-center justify-between gap-3 border-l-4 border-l-rose-600">
+              <div>
+                <span className="text-xs font-semibold text-rose-700 dark:text-rose-400">
+                  Eliminados / Anulados
+                </span>
+                <div className="font-heading text-2xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">
+                  {totalEliminadosMercancia}
+                </div>
+              </div>
+              <div className="w-10 h-10 rounded-xl bg-rose-50 dark:bg-rose-500/15 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+                <Archive className="w-5 h-5" />
+              </div>
+            </div>
+          </div>
+
+          {/* Barra de subfiltros, búsqueda y fecha */}
+          <div className="surface-card p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                {[
+                  {
+                    id: 'todo',
+                    label: `Todo (${historialRecepciones.length + totalEliminadosMercancia})`,
+                  },
+                  { id: 'entradas', label: `Entradas (${historialRecepciones.length})` },
+                  { id: 'eliminados', label: `Eliminados (${totalEliminadosMercancia})` },
+                ].map((sub) => (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    onClick={() => {
+                      setSubTabHistorico(sub.id);
+                      setPaginaHist(1);
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors ${
+                      subTabHistorico === sub.id
+                        ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900'
+                        : 'bg-slate-100 dark:bg-white/[0.06] text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-white/10'
+                    }`}
+                  >
+                    {sub.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-2">
+                {subTabHistorico === 'entradas' && historialRecepciones.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmState({ type: 'clearHistory' })}
+                    className="px-3 py-1.5 rounded-lg text-xs font-semibold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-500/10 hover:bg-rose-100 cursor-pointer"
+                  >
+                    Archivar todo en Eliminados
+                  </button>
+                )}
+                {subTabHistorico === 'eliminados' && totalEliminadosMercancia > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmState({ type: 'clearDeleted' })}
+                    className="px-3 py-1.5 rounded-lg text-xs font-semibold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-500/10 hover:bg-rose-100 cursor-pointer"
+                  >
+                    Vaciar eliminados
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-col md:flex-row gap-3">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  autoComplete="off"
+                  value={busquedaHist}
+                  onChange={(e) => {
+                    setBusquedaHist(e.target.value);
+                    setPaginaHist(1);
+                  }}
+                  placeholder="Buscar por proveedor, código de repuesto, descripción o motivo..."
+                  className="input-field h-10 pl-10 pr-4 font-medium"
+                />
+              </div>
+
+              <div className="flex items-center gap-1 overflow-x-auto no-scrollbar bg-slate-100 dark:bg-[#090d16] p-1 rounded-xl border border-slate-200 dark:border-white/[0.08]">
+                {[
+                  { id: 'todas', label: 'Todas' },
+                  { id: 'hoy', label: 'Hoy' },
+                  { id: 'semana', label: 'Últimos 7 días' },
+                  { id: 'mes', label: 'Este mes' },
+                ].map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => {
+                      setFiltroFechaHist(f.id);
+                      setPaginaHist(1);
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all cursor-pointer ${
+                      filtroFechaHist === f.id
+                        ? 'bg-red-600 text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Lista escritorio (tabla) + tarjetas móvil */}
+          <div className="surface-card overflow-hidden">
+            {registrosHistPaginados.length === 0 ? (
+              <div className="py-16 px-4 text-center text-sm text-slate-500 dark:text-slate-400">
+                No hay registros en este filtro todavía.
+              </div>
+            ) : (
+              <>
+                <div className="hidden lg:block overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="bg-slate-50 dark:bg-[#090d16] border-b border-slate-200 dark:border-white/[0.08] text-[11px] font-semibold uppercase text-slate-500">
+                      <tr>
+                        <th className="py-3 px-4">Tipo</th>
+                        <th className="py-3 px-4">Fecha</th>
+                        <th className="py-3 px-4">Detalle / Proveedor / Repuesto</th>
+                        <th className="py-3 px-3 text-center">Cant.</th>
+                        <th className="py-3 px-4 text-right">Monto / Precio</th>
+                        <th className="py-3 px-4 text-center">Acciones</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-white/[0.06]">
+                      {registrosHistPaginados.map((reg) => {
+                        const esProductoElim = reg.tipo_audit === 'producto_eliminado';
+                        const esRecepElim = reg.tipo_audit === 'recepcion_eliminada';
+                        return (
+                          <tr
+                            key={reg.audit_id}
+                            className="hover:bg-slate-50/70 dark:hover:bg-white/[0.02]"
+                          >
+                            <td className="py-3 px-4 whitespace-nowrap">
+                              {esProductoElim ? (
+                                <span className="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                                  Repuesto eliminado
+                                </span>
+                              ) : esRecepElim ? (
+                                <div className="space-y-1">
+                                  <span className="inline-block px-2 py-0.5 rounded-md text-[10px] font-bold uppercase bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300">
+                                    Entrada eliminada
+                                  </span>
+                                  {reg.stock_revertido && (
+                                    <span className="block text-[10px] font-semibold text-slate-500">
+                                      Stock revertido
+                                    </span>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                                  Entrada activa
+                                </span>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4 font-mono whitespace-nowrap text-slate-600 dark:text-slate-300">
+                              <div>{formatDate(reg.fechaHoraRegistro || reg.fecha || reg.eliminado_en)}</div>
+                              {(esRecepElim || esProductoElim) && reg.eliminado_en && (
+                                <div className="text-[11px] text-rose-600 dark:text-rose-400">
+                                  Elim: {formatDate(reg.eliminado_en)}
+                                </div>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4">
+                              {esProductoElim ? (
+                                <div>
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="font-mono font-bold text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-500/15 px-1.5 py-0.5 rounded">
+                                      {reg.codigo_corto}
+                                    </span>
+                                    <span className="font-semibold text-slate-900 dark:text-white uppercase">
+                                      {reg.descripcion}
+                                    </span>
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                                    {reg.marca} · {reg.modelo_vehiculo} · {reg.motivo_eliminacion}
+                                  </div>
+                                </div>
+                              ) : (
+                                <div>
+                                  <div className="font-semibold uppercase text-slate-900 dark:text-white">
+                                    {reg.proveedor}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate max-w-md">
+                                    {reg.total_renglones} producto(s)
+                                    {reg.notas ? ` · ${reg.notas}` : ''}
+                                  </div>
+                                  {esRecepElim && reg.motivo_eliminacion && (
+                                    <div className="text-[11px] text-amber-700 dark:text-amber-300 mt-0.5">
+                                      Motivo: {reg.motivo_eliminacion}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-3 text-center font-mono font-bold">
+                              {esProductoElim ? (
+                                <span className="text-slate-600 dark:text-slate-300">
+                                  Stock: {reg.stock_al_eliminar}
+                                </span>
+                              ) : (
+                                <span
+                                  className={
+                                    esRecepElim
+                                      ? 'text-rose-600 dark:text-rose-400'
+                                      : 'text-emerald-700 dark:text-emerald-400'
+                                  }
+                                >
+                                  +{reg.total_piezas}
+                                </span>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4 text-right font-mono font-bold whitespace-nowrap">
+                              {esProductoElim ? (
+                                <div>
+                                  <div className="text-slate-900 dark:text-white">
+                                    {formatUSD(reg.precio_detal_usd || 0)}
+                                  </div>
+                                  <div className="text-[11px] font-normal text-slate-500">
+                                    Costo: {formatUSD(reg.costo_usd || 0)}
+                                  </div>
+                                </div>
+                              ) : (
+                                formatUSD(reg.total_costo_usd || 0)
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4 text-center whitespace-nowrap">
+                              {esProductoElim ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEliminadosProductos(removeDeletedProducto(reg.audit_id));
+                                    mostrarToast('Registro de repuesto quitado del historial.', 'success');
+                                  }}
+                                  aria-label="Quitar del historial"
+                                  title="Quitar registro"
+                                  className="w-9 h-9 bg-rose-50 hover:bg-rose-100 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 rounded-xl inline-flex items-center justify-center cursor-pointer"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              ) : esRecepElim ? (
+                                <div className="flex items-center justify-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setRecepcionDetalleModal(reg)}
+                                    className="px-2.5 py-1.5 btn-secondary text-xs inline-flex items-center gap-1"
+                                  >
+                                    <Eye className="w-3.5 h-3.5" />
+                                    <span>Ver</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => restaurarRecepcionEliminada(reg)}
+                                    className="px-2.5 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <RotateCcw className="w-3.5 h-3.5" />
+                                    <span>Restaurar</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEliminadosRecepciones(removeDeletedRecepcion(reg.audit_id));
+                                      mostrarToast('Eliminado definitivo de la papelera.', 'success');
+                                    }}
+                                    aria-label="Borrar definitivo"
+                                    className="w-9 h-9 bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 rounded-xl inline-flex items-center justify-center cursor-pointer"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </div>
+                              ) : (
+                                <div className="flex items-center justify-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setRecepcionDetalleModal(reg)}
+                                    className="px-2.5 py-1.5 btn-secondary text-xs inline-flex items-center gap-1"
+                                  >
+                                    <Eye className="w-3.5 h-3.5" />
+                                    <span>Detalle</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => solicitarEliminarRecepcion(reg)}
+                                    aria-label="Eliminar recepción"
+                                    title="Eliminar / Anular recepción"
+                                    className="w-9 h-9 bg-rose-50 hover:bg-rose-100 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 rounded-xl inline-flex items-center justify-center cursor-pointer"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Cards Teléfono / Tablet */}
+                <div className="lg:hidden p-3 grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {registrosHistPaginados.map((reg) => {
+                    const esProductoElim = reg.tipo_audit === 'producto_eliminado';
+                    const esRecepElim = reg.tipo_audit === 'recepcion_eliminada';
+                    return (
+                      <div key={reg.audit_id} className="surface-muted p-4 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase ${
+                              esProductoElim
+                                ? 'bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                : esRecepElim
+                                  ? 'bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                  : 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            }`}
+                          >
+                            {esProductoElim
+                              ? 'Repuesto eliminado'
+                              : esRecepElim
+                                ? 'Entrada eliminada'
+                                : 'Entrada activa'}
+                          </span>
+                          <span className="text-[11px] font-mono text-slate-500">
+                            {formatDate(reg.eliminado_en || reg.fechaHoraRegistro || reg.fecha)}
+                          </span>
+                        </div>
+
+                        {esProductoElim ? (
+                          <div>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-mono font-bold text-xs text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-500/15 px-1.5 py-0.5 rounded">
+                                {reg.codigo_corto}
+                              </span>
+                              <span className="text-xs font-semibold text-slate-900 dark:text-white uppercase">
+                                {reg.descripcion}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-500 mt-1">
+                              Stock al eliminar: {reg.stock_al_eliminar} · Venta:{' '}
+                              {formatUSD(reg.precio_detal_usd || 0)}
+                            </p>
+                          </div>
+                        ) : (
+                          <div>
+                            <p className="font-semibold text-sm uppercase text-slate-900 dark:text-white">
+                              {reg.proveedor}
+                            </p>
+                            <p className="text-xs text-slate-500 dark:text-slate-400">
+                              {reg.total_renglones} producto(s) · +{reg.total_piezas} un. ·{' '}
+                              <strong className="font-mono text-slate-900 dark:text-white">
+                                {formatUSD(reg.total_costo_usd || 0)}
+                              </strong>
+                            </p>
+                            {esRecepElim && reg.motivo_eliminacion && (
+                              <p className="text-[11px] text-amber-700 dark:text-amber-300 mt-1">
+                                Motivo: {reg.motivo_eliminacion}
+                              </p>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center justify-end gap-1.5 pt-2 border-t border-slate-200/70 dark:border-white/[0.06]">
+                          {esProductoElim ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEliminadosProductos(removeDeletedProducto(reg.audit_id));
+                                mostrarToast('Registro quitado.', 'success');
+                              }}
+                              className="px-3 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-xs font-semibold cursor-pointer"
+                            >
+                              Quitar
+                            </button>
+                          ) : esRecepElim ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setRecepcionDetalleModal(reg)}
+                                className="px-3 py-1.5 btn-secondary text-xs"
+                              >
+                                Ver
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => restaurarRecepcionEliminada(reg)}
+                                className="px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-xs font-semibold cursor-pointer"
+                              >
+                                Restaurar
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEliminadosRecepciones(removeDeletedRecepcion(reg.audit_id));
+                                  mostrarToast('Eliminado definitivo.', 'success');
+                                }}
+                                className="px-2.5 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-xs font-semibold cursor-pointer"
+                              >
+                                Borrar
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setRecepcionDetalleModal(reg)}
+                                className="px-3 py-1.5 btn-secondary text-xs"
+                              >
+                                Ver detalle
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => solicitarEliminarRecepcion(reg)}
+                                className="px-3 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-xs font-semibold cursor-pointer"
+                              >
+                                Eliminar
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </div>
+
+          <PaginationBar
+            paginaActual={paginaHist}
+            totalPaginas={totalPaginasHist}
+            totalItems={totalHistItems}
+            itemsPorPagina={porPaginaHist}
+            onChangePagina={setPaginaHist}
+            onChangeItemsPorPagina={setPorPaginaHist}
+            opcionesItemsPorPagina={[10, 25, 50]}
+            etiquetaItem="registros"
+          />
+        </div>
+      )}
 
       {/* Desglose de productos */}
       <div className="surface-card overflow-visible">
@@ -649,6 +2366,489 @@ export default function ModuloIngresoMercancia({
           </button>
         </div>
       </div>
+        </>
+      ) : (
+        <div className="space-y-4">
+          {/* KPIs Histórico */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+            <div className="surface-card p-4 sm:p-5 flex items-center justify-between gap-3">
+              <div>
+                <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                  Entradas activas ({resumenHistKpi.totalUnidades} un.)
+                </span>
+                <div className="font-heading text-2xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">
+                  {historialRecepciones.length}
+                </div>
+              </div>
+              <div className="w-10 h-10 rounded-xl bg-slate-100 dark:bg-white/[0.06] text-slate-600 dark:text-slate-300 flex items-center justify-center shrink-0">
+                <Boxes className="w-5 h-5" />
+              </div>
+            </div>
+
+            <div className="surface-card p-4 sm:p-5 flex items-center justify-between gap-3 border-l-4 border-l-emerald-600">
+              <div>
+                <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                  Inversión en compras (USD)
+                </span>
+                <div className="font-heading text-2xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">
+                  {formatUSD(resumenHistKpi.totalUsd)}
+                </div>
+              </div>
+              <div className="w-10 h-10 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                <DollarSign className="w-5 h-5" />
+              </div>
+            </div>
+
+            <div className="surface-card p-4 sm:p-5 flex items-center justify-between gap-3 border-l-4 border-l-rose-600">
+              <div>
+                <span className="text-xs font-semibold text-rose-700 dark:text-rose-400">
+                  Eliminados / Anulados
+                </span>
+                <div className="font-heading text-2xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">
+                  {totalEliminadosMercancia}
+                </div>
+              </div>
+              <div className="w-10 h-10 rounded-xl bg-rose-50 dark:bg-rose-500/15 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+                <Archive className="w-5 h-5" />
+              </div>
+            </div>
+          </div>
+
+          {/* Barra de subfiltros, búsqueda y fecha */}
+          <div className="surface-card p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                {[
+                  {
+                    id: 'todo',
+                    label: `Todo (${historialRecepciones.length + totalEliminadosMercancia})`,
+                  },
+                  { id: 'entradas', label: `Entradas (${historialRecepciones.length})` },
+                  { id: 'eliminados', label: `Eliminados (${totalEliminadosMercancia})` },
+                ].map((sub) => (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    onClick={() => {
+                      setSubTabHistorico(sub.id);
+                      setPaginaHist(1);
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors ${
+                      subTabHistorico === sub.id
+                        ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900'
+                        : 'bg-slate-100 dark:bg-white/[0.06] text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-white/10'
+                    }`}
+                  >
+                    {sub.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-2">
+                {subTabHistorico === 'entradas' && historialRecepciones.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmState({ type: 'clearHistory' })}
+                    className="px-3 py-1.5 rounded-lg text-xs font-semibold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-500/10 hover:bg-rose-100 cursor-pointer"
+                  >
+                    Archivar todo en Eliminados
+                  </button>
+                )}
+                {subTabHistorico === 'eliminados' && totalEliminadosMercancia > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmState({ type: 'clearDeleted' })}
+                    className="px-3 py-1.5 rounded-lg text-xs font-semibold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-500/10 hover:bg-rose-100 cursor-pointer"
+                  >
+                    Vaciar eliminados
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-col md:flex-row gap-3">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  autoComplete="off"
+                  value={busquedaHist}
+                  onChange={(e) => {
+                    setBusquedaHist(e.target.value);
+                    setPaginaHist(1);
+                  }}
+                  placeholder="Buscar por proveedor, código de repuesto, descripción o motivo..."
+                  className="input-field h-10 pl-10 pr-4 font-medium"
+                />
+              </div>
+
+              <div className="flex items-center gap-1 overflow-x-auto no-scrollbar bg-slate-100 dark:bg-[#090d16] p-1 rounded-xl border border-slate-200 dark:border-white/[0.08]">
+                {[
+                  { id: 'todas', label: 'Todas' },
+                  { id: 'hoy', label: 'Hoy' },
+                  { id: 'semana', label: 'Últimos 7 días' },
+                  { id: 'mes', label: 'Este mes' },
+                ].map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => {
+                      setFiltroFechaHist(f.id);
+                      setPaginaHist(1);
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all cursor-pointer ${
+                      filtroFechaHist === f.id
+                        ? 'bg-red-600 text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Lista escritorio (tabla) + tarjetas móvil */}
+          <div className="surface-card overflow-hidden">
+            {registrosHistPaginados.length === 0 ? (
+              <div className="py-16 px-4 text-center text-sm text-slate-500 dark:text-slate-400">
+                No hay registros en este filtro todavía.
+              </div>
+            ) : (
+              <>
+                <div className="hidden lg:block overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="bg-slate-50 dark:bg-[#090d16] border-b border-slate-200 dark:border-white/[0.08] text-[11px] font-semibold uppercase text-slate-500">
+                      <tr>
+                        <th className="py-3 px-4">Tipo</th>
+                        <th className="py-3 px-4">Fecha</th>
+                        <th className="py-3 px-4">Detalle / Proveedor / Repuesto</th>
+                        <th className="py-3 px-3 text-center">Cant.</th>
+                        <th className="py-3 px-4 text-right">Monto / Precio</th>
+                        <th className="py-3 px-4 text-center">Acciones</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-white/[0.06]">
+                      {registrosHistPaginados.map((reg) => {
+                        const esProductoElim = reg.tipo_audit === 'producto_eliminado';
+                        const esRecepElim = reg.tipo_audit === 'recepcion_eliminada';
+                        return (
+                          <tr
+                            key={reg.audit_id}
+                            className="hover:bg-slate-50/70 dark:hover:bg-white/[0.02]"
+                          >
+                            <td className="py-3 px-4 whitespace-nowrap">
+                              {esProductoElim ? (
+                                <span className="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                                  Repuesto eliminado
+                                </span>
+                              ) : esRecepElim ? (
+                                <div className="space-y-1">
+                                  <span className="inline-block px-2 py-0.5 rounded-md text-[10px] font-bold uppercase bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300">
+                                    Entrada eliminada
+                                  </span>
+                                  {reg.stock_revertido && (
+                                    <span className="block text-[10px] font-semibold text-slate-500">
+                                      Stock revertido
+                                    </span>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                                  Entrada activa
+                                </span>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4 font-mono whitespace-nowrap text-slate-600 dark:text-slate-300">
+                              <div>{formatDate(reg.fechaHoraRegistro || reg.fecha || reg.eliminado_en)}</div>
+                              {(esRecepElim || esProductoElim) && reg.eliminado_en && (
+                                <div className="text-[11px] text-rose-600 dark:text-rose-400">
+                                  Elim: {formatDate(reg.eliminado_en)}
+                                </div>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4">
+                              {esProductoElim ? (
+                                <div>
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="font-mono font-bold text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-500/15 px-1.5 py-0.5 rounded">
+                                      {reg.codigo_corto}
+                                    </span>
+                                    <span className="font-semibold text-slate-900 dark:text-white uppercase">
+                                      {reg.descripcion}
+                                    </span>
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                                    {reg.marca} · {reg.modelo_vehiculo} · {reg.motivo_eliminacion}
+                                  </div>
+                                </div>
+                              ) : (
+                                <div>
+                                  <div className="font-semibold uppercase text-slate-900 dark:text-white">
+                                    {reg.proveedor}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate max-w-md">
+                                    {reg.total_renglones} producto(s)
+                                    {reg.notas ? ` · ${reg.notas}` : ''}
+                                  </div>
+                                  {esRecepElim && reg.motivo_eliminacion && (
+                                    <div className="text-[11px] text-amber-700 dark:text-amber-300 mt-0.5">
+                                      Motivo: {reg.motivo_eliminacion}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-3 text-center font-mono font-bold">
+                              {esProductoElim ? (
+                                <span className="text-slate-600 dark:text-slate-300">
+                                  Stock: {reg.stock_al_eliminar}
+                                </span>
+                              ) : (
+                                <span
+                                  className={
+                                    esRecepElim
+                                      ? 'text-rose-600 dark:text-rose-400'
+                                      : 'text-emerald-700 dark:text-emerald-400'
+                                  }
+                                >
+                                  +{reg.total_piezas}
+                                </span>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4 text-right font-mono font-bold whitespace-nowrap">
+                              {esProductoElim ? (
+                                <div>
+                                  <div className="text-slate-900 dark:text-white">
+                                    {formatUSD(reg.precio_detal_usd || 0)}
+                                  </div>
+                                  <div className="text-[11px] font-normal text-slate-500">
+                                    Costo: {formatUSD(reg.costo_usd || 0)}
+                                  </div>
+                                </div>
+                              ) : (
+                                formatUSD(reg.total_costo_usd || 0)
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4 text-center whitespace-nowrap">
+                              {esProductoElim ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEliminadosProductos(removeDeletedProducto(reg.audit_id));
+                                    mostrarToast('Registro de repuesto quitado del historial.', 'success');
+                                  }}
+                                  aria-label="Quitar del historial"
+                                  title="Quitar registro"
+                                  className="w-9 h-9 bg-rose-50 hover:bg-rose-100 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 rounded-xl inline-flex items-center justify-center cursor-pointer"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              ) : esRecepElim ? (
+                                <div className="flex items-center justify-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setRecepcionDetalleModal(reg)}
+                                    className="px-2.5 py-1.5 btn-secondary text-xs inline-flex items-center gap-1"
+                                  >
+                                    <Eye className="w-3.5 h-3.5" />
+                                    <span>Ver</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => restaurarRecepcionEliminada(reg)}
+                                    className="px-2.5 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <RotateCcw className="w-3.5 h-3.5" />
+                                    <span>Restaurar</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEliminadosRecepciones(removeDeletedRecepcion(reg.audit_id));
+                                      mostrarToast('Eliminado definitivo de la papelera.', 'success');
+                                    }}
+                                    aria-label="Borrar definitivo"
+                                    className="w-9 h-9 bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 rounded-xl inline-flex items-center justify-center cursor-pointer"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </div>
+                              ) : (
+                                <div className="flex items-center justify-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setRecepcionDetalleModal(reg)}
+                                    className="px-2.5 py-1.5 btn-secondary text-xs inline-flex items-center gap-1"
+                                  >
+                                    <Eye className="w-3.5 h-3.5" />
+                                    <span>Detalle</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => solicitarEliminarRecepcion(reg)}
+                                    aria-label="Eliminar recepción"
+                                    title="Eliminar / Anular recepción"
+                                    className="w-9 h-9 bg-rose-50 hover:bg-rose-100 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 rounded-xl inline-flex items-center justify-center cursor-pointer"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Cards Teléfono / Tablet */}
+                <div className="lg:hidden p-3 grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {registrosHistPaginados.map((reg) => {
+                    const esProductoElim = reg.tipo_audit === 'producto_eliminado';
+                    const esRecepElim = reg.tipo_audit === 'recepcion_eliminada';
+                    return (
+                      <div key={reg.audit_id} className="surface-muted p-4 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase ${
+                              esProductoElim
+                                ? 'bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                : esRecepElim
+                                  ? 'bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                  : 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            }`}
+                          >
+                            {esProductoElim
+                              ? 'Repuesto eliminado'
+                              : esRecepElim
+                                ? 'Entrada eliminada'
+                                : 'Entrada activa'}
+                          </span>
+                          <span className="text-[11px] font-mono text-slate-500">
+                            {formatDate(reg.eliminado_en || reg.fechaHoraRegistro || reg.fecha)}
+                          </span>
+                        </div>
+
+                        {esProductoElim ? (
+                          <div>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-mono font-bold text-xs text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-500/15 px-1.5 py-0.5 rounded">
+                                {reg.codigo_corto}
+                              </span>
+                              <span className="text-xs font-semibold text-slate-900 dark:text-white uppercase">
+                                {reg.descripcion}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-500 mt-1">
+                              Stock al eliminar: {reg.stock_al_eliminar} · Venta:{' '}
+                              {formatUSD(reg.precio_detal_usd || 0)}
+                            </p>
+                          </div>
+                        ) : (
+                          <div>
+                            <p className="font-semibold text-sm uppercase text-slate-900 dark:text-white">
+                              {reg.proveedor}
+                            </p>
+                            <p className="text-xs text-slate-500 dark:text-slate-400">
+                              {reg.total_renglones} producto(s) · +{reg.total_piezas} un. ·{' '}
+                              <strong className="font-mono text-slate-900 dark:text-white">
+                                {formatUSD(reg.total_costo_usd || 0)}
+                              </strong>
+                            </p>
+                            {esRecepElim && reg.motivo_eliminacion && (
+                              <p className="text-[11px] text-amber-700 dark:text-amber-300 mt-1">
+                                Motivo: {reg.motivo_eliminacion}
+                              </p>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center justify-end gap-1.5 pt-2 border-t border-slate-200/70 dark:border-white/[0.06]">
+                          {esProductoElim ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEliminadosProductos(removeDeletedProducto(reg.audit_id));
+                                mostrarToast('Registro quitado.', 'success');
+                              }}
+                              className="px-3 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-xs font-semibold cursor-pointer"
+                            >
+                              Quitar
+                            </button>
+                          ) : esRecepElim ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setRecepcionDetalleModal(reg)}
+                                className="px-3 py-1.5 btn-secondary text-xs"
+                              >
+                                Ver
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => restaurarRecepcionEliminada(reg)}
+                                className="px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-xs font-semibold cursor-pointer"
+                              >
+                                Restaurar
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEliminadosRecepciones(removeDeletedRecepcion(reg.audit_id));
+                                  mostrarToast('Eliminado definitivo.', 'success');
+                                }}
+                                className="px-2.5 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-xs font-semibold cursor-pointer"
+                              >
+                                Borrar
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setRecepcionDetalleModal(reg)}
+                                className="px-3 py-1.5 btn-secondary text-xs"
+                              >
+                                Ver detalle
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => solicitarEliminarRecepcion(reg)}
+                                className="px-3 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-xs font-semibold cursor-pointer"
+                              >
+                                Eliminar
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </div>
+
+          <PaginationBar
+            paginaActual={paginaHist}
+            totalPaginas={totalPaginasHist}
+            totalItems={totalHistItems}
+            itemsPorPagina={porPaginaHist}
+            onChangePagina={setPaginaHist}
+            onChangeItemsPorPagina={setPorPaginaHist}
+            opcionesItemsPorPagina={[10, 25, 50]}
+            etiquetaItem="registros"
+          />
+        </div>
+      )}
 
       {/* Confirmaciones */}
       <ConfirmModal
@@ -664,17 +2864,129 @@ export default function ModuloIngresoMercancia({
 
       <ConfirmModal
         open={confirmState?.type === 'clearHistory'}
-        title="¿Vaciar historial de recepciones?"
-        description="Se eliminará el registro local de recepciones guardadas en este equipo."
-        confirmLabel="Vaciar historial"
+        title="¿Archivar entradas en Eliminados?"
+        description="Todas las recepciones activas se moverán a la pestaña Eliminados para mantener el registro."
+        confirmLabel="Sí, archivar"
         cancelLabel="Cancelar"
         variant="danger"
         onConfirm={() => {
+          const actualizados = recordBulkDeletedRecepciones(
+            historialRecepciones,
+            'Archivadas masivamente desde Histórico'
+          );
+          setEliminadosRecepciones(actualizados);
           setHistorialRecepciones([]);
           setConfirmState(null);
+          mostrarToast('Recepciones movidas a Eliminados.', 'warning');
         }}
         onCancel={() => setConfirmState(null)}
       />
+
+      <ConfirmModal
+        open={confirmState?.type === 'clearDeleted'}
+        title="¿Vaciar registros eliminados?"
+        description="Se borrarán definitivamente las entradas anuladas y repuestos eliminados guardados localmente."
+        confirmLabel="Vaciar eliminados"
+        cancelLabel="Cancelar"
+        variant="danger"
+        onConfirm={() => {
+          setEliminadosRecepciones(clearDeletedRecepciones());
+          setEliminadosProductos(clearDeletedProductos());
+          setConfirmState(null);
+          mostrarToast('Historial de eliminados vaciado.', 'success');
+        }}
+        onCancel={() => setConfirmState(null)}
+      />
+
+      {/* Modal confirmar eliminación individual de recepción */}
+      {recepcionAEliminar &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            {...getBackdropProps(() => !procesandoElimRec && setRecepcionAEliminar(null))}
+            className="fixed inset-0 z-[10000] bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto animate-fade-in"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="bg-white dark:bg-[#0e1422] border border-slate-200 dark:border-white/10 rounded-2xl max-w-md w-full p-5 sm:p-6 shadow-2xl space-y-4 my-auto animate-scale-in"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h3 className="font-heading font-bold text-base text-slate-900 dark:text-white">
+                    ¿Eliminar esta entrada?
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    Se moverá al apartado <strong>Eliminados</strong> conservando todo su detalle.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => !procesandoElimRec && setRecepcionAEliminar(null)}
+                  className="p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-white rounded-lg cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="bg-slate-50 dark:bg-[#090d16] border border-slate-200/80 dark:border-white/[0.08] rounded-xl p-3.5 text-xs space-y-1">
+                <div className="font-semibold uppercase text-slate-900 dark:text-white">
+                  {recepcionAEliminar.proveedor}
+                </div>
+                <div className="text-slate-500 font-mono">
+                  {recepcionAEliminar.fecha} · +{recepcionAEliminar.total_piezas} un. ·{' '}
+                  {formatUSD(recepcionAEliminar.total_costo_usd || 0)}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                  Motivo (opcional)
+                </label>
+                <input
+                  type="text"
+                  autoComplete="off"
+                  value={motivoEliminacionRec}
+                  onChange={(e) => setMotivoEliminacionRec(e.target.value)}
+                  placeholder="Ej. Recepción duplicada, error en factura..."
+                  className="input-field h-10 px-3 text-xs"
+                />
+              </div>
+
+              <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.02] cursor-pointer text-xs">
+                <input
+                  type="checkbox"
+                  checked={revertirStockAlEliminar}
+                  onChange={(e) => setRevertirStockAlEliminar(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-red-600 focus:ring-red-500"
+                />
+                <span className="text-slate-700 dark:text-slate-300 leading-relaxed">
+                  También <strong>restar del inventario</strong> en Supabase las +{recepcionAEliminar.total_piezas}{' '}
+                  unidades ingresadas en esta recepción.
+                </span>
+              </label>
+
+              <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setRecepcionAEliminar(null)}
+                  disabled={procesandoElimRec}
+                  className="min-h-[40px] px-4 btn-secondary text-xs"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  onClick={confirmarEliminarRecepcion}
+                  disabled={procesandoElimRec}
+                  className="min-h-[40px] px-5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold shadow-sm cursor-pointer disabled:opacity-50"
+                >
+                  {procesandoElimRec ? 'Procesando...' : 'Confirmar eliminación'}
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
 
       <ConfirmModal
         open={confirmState?.type === 'submit'}
@@ -695,108 +3007,17 @@ export default function ModuloIngresoMercancia({
         onCancel={() => setConfirmState(null)}
       />
 
-      {/* Modal Historial Recepciones */}
-      {verHistorial &&
-        typeof document !== 'undefined' &&
-        createPortal(
-          <div
-            {...getBackdropProps(() => setVerHistorial(false))}
-            className="fixed inset-0 z-[9999] bg-slate-950/60 dark:bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in"
-          >
-            <div
-              onClick={(e) => e.stopPropagation()}
-              className="bg-white dark:bg-[#0e1422] border border-slate-200 dark:border-white/10 rounded-2xl max-w-4xl w-full p-5 shadow-2xl space-y-4 animate-scale-in"
-            >
-              <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-white/[0.08]">
-                <div className="flex items-center gap-2.5">
-                  <History className="w-5 h-5 text-red-600 dark:text-red-400" />
-                  <div>
-                    <h3 className="font-heading font-bold text-sm sm:text-base text-slate-900 dark:text-white">
-                      Historial de recepciones
-                    </h3>
-                    <p className="text-xs text-slate-500 dark:text-slate-400">
-                      {historialRecepciones.length} recepciones guardadas localmente
-                    </p>
-                  </div>
-                </div>
-                <div className="flex items-center gap-2">
-                  {historialRecepciones.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmState({ type: 'clearHistory' })}
-                      className="text-xs font-semibold text-rose-600 hover:underline mr-2 cursor-pointer"
-                    >
-                      Vaciar
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setVerHistorial(false)}
-                    aria-label="Cerrar"
-                    className="p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-white rounded-lg cursor-pointer"
-                  >
-                    <X className="w-5 h-5" />
-                  </button>
-                </div>
-              </div>
-
-              <div className="max-h-96 overflow-x-auto overflow-y-auto rounded-xl border border-slate-200 dark:border-white/10">
-                <table className="w-full min-w-[540px] text-left text-xs border-collapse">
-                  <thead className="bg-slate-50 dark:bg-[#090d16] text-[11px] font-semibold uppercase text-slate-500 sticky top-0">
-                    <tr>
-                      <th className="py-2.5 px-3">Fecha</th>
-                      <th className="py-2.5 px-3">Proveedor</th>
-                      <th className="py-2.5 px-2 text-center">Ítems</th>
-                      <th className="py-2.5 px-2 text-center">Unidades</th>
-                      <th className="py-2.5 px-3 text-right">Total</th>
-                      <th className="py-2.5 px-3 text-center">Acción</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-white/[0.06]">
-                    {historialRecepciones.map((rec) => (
-                      <tr key={rec.id} className="hover:bg-slate-50/70 dark:hover:bg-white/[0.02]">
-                        <td className="py-2.5 px-3 font-mono whitespace-nowrap">{rec.fecha}</td>
-                        <td className="py-2.5 px-3 font-semibold uppercase truncate max-w-[200px]">
-                          {rec.proveedor}
-                        </td>
-                        <td className="py-2.5 px-2 text-center font-mono">{rec.total_renglones}</td>
-                        <td className="py-2.5 px-2 text-center font-mono font-bold text-emerald-700 dark:text-emerald-400">
-                          +{rec.total_piezas}
-                        </td>
-                        <td className="py-2.5 px-3 text-right font-mono font-bold whitespace-nowrap">
-                          {formatUSD(rec.total_costo_usd || 0)}
-                        </td>
-                        <td className="py-2.5 px-3 text-center">
-                          <button
-                            type="button"
-                            onClick={() => setRecepcionDetalleModal(rec)}
-                            className="px-2.5 py-1 btn-secondary text-xs inline-flex items-center gap-1"
-                          >
-                            <Eye className="w-3.5 h-3.5" />
-                            <span>Ver</span>
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>,
-          document.body
-        )}
-
       {/* Detalle de recepción */}
       {recepcionDetalleModal &&
         typeof document !== 'undefined' &&
         createPortal(
           <div
             {...getBackdropProps(() => setRecepcionDetalleModal(null))}
-            className="fixed inset-0 z-[10000] bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in"
+            className="fixed inset-0 z-[10000] bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto animate-fade-in"
           >
             <div
               onClick={(e) => e.stopPropagation()}
-              className="bg-white dark:bg-[#0e1422] border border-slate-200 dark:border-white/10 rounded-2xl max-w-3xl w-full p-5 shadow-2xl space-y-4 animate-scale-in"
+              className="bg-white dark:bg-[#0e1422] border border-slate-200 dark:border-white/10 rounded-2xl max-w-3xl w-full p-5 shadow-2xl space-y-4 my-auto max-h-[90dvh] overflow-y-auto animate-scale-in"
             >
               <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-white/[0.08]">
                 <div>
@@ -804,7 +3025,11 @@ export default function ModuloIngresoMercancia({
                     Recepción: {recepcionDetalleModal.proveedor}
                   </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-                    {recepcionDetalleModal.fecha} · Total: {formatUSD(recepcionDetalleModal.total_costo_usd || 0)}
+                    {recepcionDetalleModal.fecha} · Total:{' '}
+                    {formatUSD(recepcionDetalleModal.total_costo_usd || 0)}
+                    {recepcionDetalleModal.eliminado_en
+                      ? ` · Eliminada: ${formatDate(recepcionDetalleModal.eliminado_en)}`
+                      : ''}
                   </p>
                 </div>
                 <button
@@ -816,12 +3041,20 @@ export default function ModuloIngresoMercancia({
                 </button>
               </div>
 
+              {recepcionDetalleModal.motivo_eliminacion && (
+                <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/25 text-xs text-amber-800 dark:text-amber-300">
+                  <strong>Motivo:</strong> {recepcionDetalleModal.motivo_eliminacion}
+                  {recepcionDetalleModal.stock_revertido ? ' (Stock revertido del inventario)' : ''}
+                </div>
+              )}
+
               <div className="max-h-72 overflow-x-auto overflow-y-auto rounded-xl border border-slate-200 dark:border-white/10">
                 <table className="w-full min-w-[520px] text-left text-xs border-collapse">
                   <thead className="bg-slate-50 dark:bg-[#090d16] text-[11px] font-semibold uppercase text-slate-500 sticky top-0">
                     <tr>
                       <th className="py-2 px-3">Código</th>
                       <th className="py-2 px-3">Descripción</th>
+                      <th className="py-2 px-2 text-center">Stock ant. → nuevo</th>
                       <th className="py-2 px-2 text-center">Cant.</th>
                       <th className="py-2 px-3 text-right">Costo unit.</th>
                       <th className="py-2 px-3 text-right">Subtotal</th>
@@ -834,6 +3067,9 @@ export default function ModuloIngresoMercancia({
                           {it.codigo_corto}
                         </td>
                         <td className="py-2 px-3 uppercase">{it.descripcion}</td>
+                        <td className="py-2 px-2 text-center font-mono text-slate-500">
+                          {it.stock_anterior ?? '—'} → {it.nuevo_stock ?? '—'}
+                        </td>
                         <td className="py-2 px-2 text-center font-mono font-bold text-emerald-700 dark:text-emerald-400">
                           +{it.cantidad_recibida}
                         </td>
@@ -1443,6 +3679,489 @@ function FilaRenglon({
           />
         </div>
       </div>
+        </>
+      ) : (
+        <div className="space-y-4">
+          {/* KPIs Histórico */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+            <div className="surface-card p-4 sm:p-5 flex items-center justify-between gap-3">
+              <div>
+                <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                  Entradas activas ({resumenHistKpi.totalUnidades} un.)
+                </span>
+                <div className="font-heading text-2xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">
+                  {historialRecepciones.length}
+                </div>
+              </div>
+              <div className="w-10 h-10 rounded-xl bg-slate-100 dark:bg-white/[0.06] text-slate-600 dark:text-slate-300 flex items-center justify-center shrink-0">
+                <Boxes className="w-5 h-5" />
+              </div>
+            </div>
+
+            <div className="surface-card p-4 sm:p-5 flex items-center justify-between gap-3 border-l-4 border-l-emerald-600">
+              <div>
+                <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                  Inversión en compras (USD)
+                </span>
+                <div className="font-heading text-2xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">
+                  {formatUSD(resumenHistKpi.totalUsd)}
+                </div>
+              </div>
+              <div className="w-10 h-10 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                <DollarSign className="w-5 h-5" />
+              </div>
+            </div>
+
+            <div className="surface-card p-4 sm:p-5 flex items-center justify-between gap-3 border-l-4 border-l-rose-600">
+              <div>
+                <span className="text-xs font-semibold text-rose-700 dark:text-rose-400">
+                  Eliminados / Anulados
+                </span>
+                <div className="font-heading text-2xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">
+                  {totalEliminadosMercancia}
+                </div>
+              </div>
+              <div className="w-10 h-10 rounded-xl bg-rose-50 dark:bg-rose-500/15 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+                <Archive className="w-5 h-5" />
+              </div>
+            </div>
+          </div>
+
+          {/* Barra de subfiltros, búsqueda y fecha */}
+          <div className="surface-card p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                {[
+                  {
+                    id: 'todo',
+                    label: `Todo (${historialRecepciones.length + totalEliminadosMercancia})`,
+                  },
+                  { id: 'entradas', label: `Entradas (${historialRecepciones.length})` },
+                  { id: 'eliminados', label: `Eliminados (${totalEliminadosMercancia})` },
+                ].map((sub) => (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    onClick={() => {
+                      setSubTabHistorico(sub.id);
+                      setPaginaHist(1);
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors ${
+                      subTabHistorico === sub.id
+                        ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900'
+                        : 'bg-slate-100 dark:bg-white/[0.06] text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-white/10'
+                    }`}
+                  >
+                    {sub.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-2">
+                {subTabHistorico === 'entradas' && historialRecepciones.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmState({ type: 'clearHistory' })}
+                    className="px-3 py-1.5 rounded-lg text-xs font-semibold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-500/10 hover:bg-rose-100 cursor-pointer"
+                  >
+                    Archivar todo en Eliminados
+                  </button>
+                )}
+                {subTabHistorico === 'eliminados' && totalEliminadosMercancia > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmState({ type: 'clearDeleted' })}
+                    className="px-3 py-1.5 rounded-lg text-xs font-semibold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-500/10 hover:bg-rose-100 cursor-pointer"
+                  >
+                    Vaciar eliminados
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-col md:flex-row gap-3">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  autoComplete="off"
+                  value={busquedaHist}
+                  onChange={(e) => {
+                    setBusquedaHist(e.target.value);
+                    setPaginaHist(1);
+                  }}
+                  placeholder="Buscar por proveedor, código de repuesto, descripción o motivo..."
+                  className="input-field h-10 pl-10 pr-4 font-medium"
+                />
+              </div>
+
+              <div className="flex items-center gap-1 overflow-x-auto no-scrollbar bg-slate-100 dark:bg-[#090d16] p-1 rounded-xl border border-slate-200 dark:border-white/[0.08]">
+                {[
+                  { id: 'todas', label: 'Todas' },
+                  { id: 'hoy', label: 'Hoy' },
+                  { id: 'semana', label: 'Últimos 7 días' },
+                  { id: 'mes', label: 'Este mes' },
+                ].map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => {
+                      setFiltroFechaHist(f.id);
+                      setPaginaHist(1);
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all cursor-pointer ${
+                      filtroFechaHist === f.id
+                        ? 'bg-red-600 text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Lista escritorio (tabla) + tarjetas móvil */}
+          <div className="surface-card overflow-hidden">
+            {registrosHistPaginados.length === 0 ? (
+              <div className="py-16 px-4 text-center text-sm text-slate-500 dark:text-slate-400">
+                No hay registros en este filtro todavía.
+              </div>
+            ) : (
+              <>
+                <div className="hidden lg:block overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="bg-slate-50 dark:bg-[#090d16] border-b border-slate-200 dark:border-white/[0.08] text-[11px] font-semibold uppercase text-slate-500">
+                      <tr>
+                        <th className="py-3 px-4">Tipo</th>
+                        <th className="py-3 px-4">Fecha</th>
+                        <th className="py-3 px-4">Detalle / Proveedor / Repuesto</th>
+                        <th className="py-3 px-3 text-center">Cant.</th>
+                        <th className="py-3 px-4 text-right">Monto / Precio</th>
+                        <th className="py-3 px-4 text-center">Acciones</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-white/[0.06]">
+                      {registrosHistPaginados.map((reg) => {
+                        const esProductoElim = reg.tipo_audit === 'producto_eliminado';
+                        const esRecepElim = reg.tipo_audit === 'recepcion_eliminada';
+                        return (
+                          <tr
+                            key={reg.audit_id}
+                            className="hover:bg-slate-50/70 dark:hover:bg-white/[0.02]"
+                          >
+                            <td className="py-3 px-4 whitespace-nowrap">
+                              {esProductoElim ? (
+                                <span className="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                                  Repuesto eliminado
+                                </span>
+                              ) : esRecepElim ? (
+                                <div className="space-y-1">
+                                  <span className="inline-block px-2 py-0.5 rounded-md text-[10px] font-bold uppercase bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300">
+                                    Entrada eliminada
+                                  </span>
+                                  {reg.stock_revertido && (
+                                    <span className="block text-[10px] font-semibold text-slate-500">
+                                      Stock revertido
+                                    </span>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                                  Entrada activa
+                                </span>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4 font-mono whitespace-nowrap text-slate-600 dark:text-slate-300">
+                              <div>{formatDate(reg.fechaHoraRegistro || reg.fecha || reg.eliminado_en)}</div>
+                              {(esRecepElim || esProductoElim) && reg.eliminado_en && (
+                                <div className="text-[11px] text-rose-600 dark:text-rose-400">
+                                  Elim: {formatDate(reg.eliminado_en)}
+                                </div>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4">
+                              {esProductoElim ? (
+                                <div>
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="font-mono font-bold text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-500/15 px-1.5 py-0.5 rounded">
+                                      {reg.codigo_corto}
+                                    </span>
+                                    <span className="font-semibold text-slate-900 dark:text-white uppercase">
+                                      {reg.descripcion}
+                                    </span>
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                                    {reg.marca} · {reg.modelo_vehiculo} · {reg.motivo_eliminacion}
+                                  </div>
+                                </div>
+                              ) : (
+                                <div>
+                                  <div className="font-semibold uppercase text-slate-900 dark:text-white">
+                                    {reg.proveedor}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate max-w-md">
+                                    {reg.total_renglones} producto(s)
+                                    {reg.notas ? ` · ${reg.notas}` : ''}
+                                  </div>
+                                  {esRecepElim && reg.motivo_eliminacion && (
+                                    <div className="text-[11px] text-amber-700 dark:text-amber-300 mt-0.5">
+                                      Motivo: {reg.motivo_eliminacion}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-3 text-center font-mono font-bold">
+                              {esProductoElim ? (
+                                <span className="text-slate-600 dark:text-slate-300">
+                                  Stock: {reg.stock_al_eliminar}
+                                </span>
+                              ) : (
+                                <span
+                                  className={
+                                    esRecepElim
+                                      ? 'text-rose-600 dark:text-rose-400'
+                                      : 'text-emerald-700 dark:text-emerald-400'
+                                  }
+                                >
+                                  +{reg.total_piezas}
+                                </span>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4 text-right font-mono font-bold whitespace-nowrap">
+                              {esProductoElim ? (
+                                <div>
+                                  <div className="text-slate-900 dark:text-white">
+                                    {formatUSD(reg.precio_detal_usd || 0)}
+                                  </div>
+                                  <div className="text-[11px] font-normal text-slate-500">
+                                    Costo: {formatUSD(reg.costo_usd || 0)}
+                                  </div>
+                                </div>
+                              ) : (
+                                formatUSD(reg.total_costo_usd || 0)
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4 text-center whitespace-nowrap">
+                              {esProductoElim ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEliminadosProductos(removeDeletedProducto(reg.audit_id));
+                                    mostrarToast('Registro de repuesto quitado del historial.', 'success');
+                                  }}
+                                  aria-label="Quitar del historial"
+                                  title="Quitar registro"
+                                  className="w-9 h-9 bg-rose-50 hover:bg-rose-100 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 rounded-xl inline-flex items-center justify-center cursor-pointer"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              ) : esRecepElim ? (
+                                <div className="flex items-center justify-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setRecepcionDetalleModal(reg)}
+                                    className="px-2.5 py-1.5 btn-secondary text-xs inline-flex items-center gap-1"
+                                  >
+                                    <Eye className="w-3.5 h-3.5" />
+                                    <span>Ver</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => restaurarRecepcionEliminada(reg)}
+                                    className="px-2.5 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <RotateCcw className="w-3.5 h-3.5" />
+                                    <span>Restaurar</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEliminadosRecepciones(removeDeletedRecepcion(reg.audit_id));
+                                      mostrarToast('Eliminado definitivo de la papelera.', 'success');
+                                    }}
+                                    aria-label="Borrar definitivo"
+                                    className="w-9 h-9 bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 rounded-xl inline-flex items-center justify-center cursor-pointer"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </div>
+                              ) : (
+                                <div className="flex items-center justify-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setRecepcionDetalleModal(reg)}
+                                    className="px-2.5 py-1.5 btn-secondary text-xs inline-flex items-center gap-1"
+                                  >
+                                    <Eye className="w-3.5 h-3.5" />
+                                    <span>Detalle</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => solicitarEliminarRecepcion(reg)}
+                                    aria-label="Eliminar recepción"
+                                    title="Eliminar / Anular recepción"
+                                    className="w-9 h-9 bg-rose-50 hover:bg-rose-100 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 rounded-xl inline-flex items-center justify-center cursor-pointer"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Cards Teléfono / Tablet */}
+                <div className="lg:hidden p-3 grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {registrosHistPaginados.map((reg) => {
+                    const esProductoElim = reg.tipo_audit === 'producto_eliminado';
+                    const esRecepElim = reg.tipo_audit === 'recepcion_eliminada';
+                    return (
+                      <div key={reg.audit_id} className="surface-muted p-4 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase ${
+                              esProductoElim
+                                ? 'bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                : esRecepElim
+                                  ? 'bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                  : 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            }`}
+                          >
+                            {esProductoElim
+                              ? 'Repuesto eliminado'
+                              : esRecepElim
+                                ? 'Entrada eliminada'
+                                : 'Entrada activa'}
+                          </span>
+                          <span className="text-[11px] font-mono text-slate-500">
+                            {formatDate(reg.eliminado_en || reg.fechaHoraRegistro || reg.fecha)}
+                          </span>
+                        </div>
+
+                        {esProductoElim ? (
+                          <div>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-mono font-bold text-xs text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-500/15 px-1.5 py-0.5 rounded">
+                                {reg.codigo_corto}
+                              </span>
+                              <span className="text-xs font-semibold text-slate-900 dark:text-white uppercase">
+                                {reg.descripcion}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-500 mt-1">
+                              Stock al eliminar: {reg.stock_al_eliminar} · Venta:{' '}
+                              {formatUSD(reg.precio_detal_usd || 0)}
+                            </p>
+                          </div>
+                        ) : (
+                          <div>
+                            <p className="font-semibold text-sm uppercase text-slate-900 dark:text-white">
+                              {reg.proveedor}
+                            </p>
+                            <p className="text-xs text-slate-500 dark:text-slate-400">
+                              {reg.total_renglones} producto(s) · +{reg.total_piezas} un. ·{' '}
+                              <strong className="font-mono text-slate-900 dark:text-white">
+                                {formatUSD(reg.total_costo_usd || 0)}
+                              </strong>
+                            </p>
+                            {esRecepElim && reg.motivo_eliminacion && (
+                              <p className="text-[11px] text-amber-700 dark:text-amber-300 mt-1">
+                                Motivo: {reg.motivo_eliminacion}
+                              </p>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center justify-end gap-1.5 pt-2 border-t border-slate-200/70 dark:border-white/[0.06]">
+                          {esProductoElim ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEliminadosProductos(removeDeletedProducto(reg.audit_id));
+                                mostrarToast('Registro quitado.', 'success');
+                              }}
+                              className="px-3 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-xs font-semibold cursor-pointer"
+                            >
+                              Quitar
+                            </button>
+                          ) : esRecepElim ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setRecepcionDetalleModal(reg)}
+                                className="px-3 py-1.5 btn-secondary text-xs"
+                              >
+                                Ver
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => restaurarRecepcionEliminada(reg)}
+                                className="px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-xs font-semibold cursor-pointer"
+                              >
+                                Restaurar
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEliminadosRecepciones(removeDeletedRecepcion(reg.audit_id));
+                                  mostrarToast('Eliminado definitivo.', 'success');
+                                }}
+                                className="px-2.5 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-xs font-semibold cursor-pointer"
+                              >
+                                Borrar
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setRecepcionDetalleModal(reg)}
+                                className="px-3 py-1.5 btn-secondary text-xs"
+                              >
+                                Ver detalle
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => solicitarEliminarRecepcion(reg)}
+                                className="px-3 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-xs font-semibold cursor-pointer"
+                              >
+                                Eliminar
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </div>
+
+          <PaginationBar
+            paginaActual={paginaHist}
+            totalPaginas={totalPaginasHist}
+            totalItems={totalHistItems}
+            itemsPorPagina={porPaginaHist}
+            onChangePagina={setPaginaHist}
+            onChangeItemsPorPagina={setPorPaginaHist}
+            opcionesItemsPorPagina={[10, 25, 50]}
+            etiquetaItem="registros"
+          />
+        </div>
+      )}
 
       {/* Eliminar */}
       <div className="col-span-2 sm:col-span-1 flex items-end sm:items-center justify-end sm:justify-center h-full">
@@ -1609,6 +4328,489 @@ function SelectorProveedor({ inputId, value, onChange, sugerencias = [] }) {
           </button>
         </div>
       </div>
+        </>
+      ) : (
+        <div className="space-y-4">
+          {/* KPIs Histórico */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+            <div className="surface-card p-4 sm:p-5 flex items-center justify-between gap-3">
+              <div>
+                <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                  Entradas activas ({resumenHistKpi.totalUnidades} un.)
+                </span>
+                <div className="font-heading text-2xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">
+                  {historialRecepciones.length}
+                </div>
+              </div>
+              <div className="w-10 h-10 rounded-xl bg-slate-100 dark:bg-white/[0.06] text-slate-600 dark:text-slate-300 flex items-center justify-center shrink-0">
+                <Boxes className="w-5 h-5" />
+              </div>
+            </div>
+
+            <div className="surface-card p-4 sm:p-5 flex items-center justify-between gap-3 border-l-4 border-l-emerald-600">
+              <div>
+                <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                  Inversión en compras (USD)
+                </span>
+                <div className="font-heading text-2xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">
+                  {formatUSD(resumenHistKpi.totalUsd)}
+                </div>
+              </div>
+              <div className="w-10 h-10 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                <DollarSign className="w-5 h-5" />
+              </div>
+            </div>
+
+            <div className="surface-card p-4 sm:p-5 flex items-center justify-between gap-3 border-l-4 border-l-rose-600">
+              <div>
+                <span className="text-xs font-semibold text-rose-700 dark:text-rose-400">
+                  Eliminados / Anulados
+                </span>
+                <div className="font-heading text-2xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">
+                  {totalEliminadosMercancia}
+                </div>
+              </div>
+              <div className="w-10 h-10 rounded-xl bg-rose-50 dark:bg-rose-500/15 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+                <Archive className="w-5 h-5" />
+              </div>
+            </div>
+          </div>
+
+          {/* Barra de subfiltros, búsqueda y fecha */}
+          <div className="surface-card p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                {[
+                  {
+                    id: 'todo',
+                    label: `Todo (${historialRecepciones.length + totalEliminadosMercancia})`,
+                  },
+                  { id: 'entradas', label: `Entradas (${historialRecepciones.length})` },
+                  { id: 'eliminados', label: `Eliminados (${totalEliminadosMercancia})` },
+                ].map((sub) => (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    onClick={() => {
+                      setSubTabHistorico(sub.id);
+                      setPaginaHist(1);
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors ${
+                      subTabHistorico === sub.id
+                        ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900'
+                        : 'bg-slate-100 dark:bg-white/[0.06] text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-white/10'
+                    }`}
+                  >
+                    {sub.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-2">
+                {subTabHistorico === 'entradas' && historialRecepciones.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmState({ type: 'clearHistory' })}
+                    className="px-3 py-1.5 rounded-lg text-xs font-semibold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-500/10 hover:bg-rose-100 cursor-pointer"
+                  >
+                    Archivar todo en Eliminados
+                  </button>
+                )}
+                {subTabHistorico === 'eliminados' && totalEliminadosMercancia > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmState({ type: 'clearDeleted' })}
+                    className="px-3 py-1.5 rounded-lg text-xs font-semibold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-500/10 hover:bg-rose-100 cursor-pointer"
+                  >
+                    Vaciar eliminados
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-col md:flex-row gap-3">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  autoComplete="off"
+                  value={busquedaHist}
+                  onChange={(e) => {
+                    setBusquedaHist(e.target.value);
+                    setPaginaHist(1);
+                  }}
+                  placeholder="Buscar por proveedor, código de repuesto, descripción o motivo..."
+                  className="input-field h-10 pl-10 pr-4 font-medium"
+                />
+              </div>
+
+              <div className="flex items-center gap-1 overflow-x-auto no-scrollbar bg-slate-100 dark:bg-[#090d16] p-1 rounded-xl border border-slate-200 dark:border-white/[0.08]">
+                {[
+                  { id: 'todas', label: 'Todas' },
+                  { id: 'hoy', label: 'Hoy' },
+                  { id: 'semana', label: 'Últimos 7 días' },
+                  { id: 'mes', label: 'Este mes' },
+                ].map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => {
+                      setFiltroFechaHist(f.id);
+                      setPaginaHist(1);
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all cursor-pointer ${
+                      filtroFechaHist === f.id
+                        ? 'bg-red-600 text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Lista escritorio (tabla) + tarjetas móvil */}
+          <div className="surface-card overflow-hidden">
+            {registrosHistPaginados.length === 0 ? (
+              <div className="py-16 px-4 text-center text-sm text-slate-500 dark:text-slate-400">
+                No hay registros en este filtro todavía.
+              </div>
+            ) : (
+              <>
+                <div className="hidden lg:block overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="bg-slate-50 dark:bg-[#090d16] border-b border-slate-200 dark:border-white/[0.08] text-[11px] font-semibold uppercase text-slate-500">
+                      <tr>
+                        <th className="py-3 px-4">Tipo</th>
+                        <th className="py-3 px-4">Fecha</th>
+                        <th className="py-3 px-4">Detalle / Proveedor / Repuesto</th>
+                        <th className="py-3 px-3 text-center">Cant.</th>
+                        <th className="py-3 px-4 text-right">Monto / Precio</th>
+                        <th className="py-3 px-4 text-center">Acciones</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-white/[0.06]">
+                      {registrosHistPaginados.map((reg) => {
+                        const esProductoElim = reg.tipo_audit === 'producto_eliminado';
+                        const esRecepElim = reg.tipo_audit === 'recepcion_eliminada';
+                        return (
+                          <tr
+                            key={reg.audit_id}
+                            className="hover:bg-slate-50/70 dark:hover:bg-white/[0.02]"
+                          >
+                            <td className="py-3 px-4 whitespace-nowrap">
+                              {esProductoElim ? (
+                                <span className="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                                  Repuesto eliminado
+                                </span>
+                              ) : esRecepElim ? (
+                                <div className="space-y-1">
+                                  <span className="inline-block px-2 py-0.5 rounded-md text-[10px] font-bold uppercase bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300">
+                                    Entrada eliminada
+                                  </span>
+                                  {reg.stock_revertido && (
+                                    <span className="block text-[10px] font-semibold text-slate-500">
+                                      Stock revertido
+                                    </span>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                                  Entrada activa
+                                </span>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4 font-mono whitespace-nowrap text-slate-600 dark:text-slate-300">
+                              <div>{formatDate(reg.fechaHoraRegistro || reg.fecha || reg.eliminado_en)}</div>
+                              {(esRecepElim || esProductoElim) && reg.eliminado_en && (
+                                <div className="text-[11px] text-rose-600 dark:text-rose-400">
+                                  Elim: {formatDate(reg.eliminado_en)}
+                                </div>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4">
+                              {esProductoElim ? (
+                                <div>
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="font-mono font-bold text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-500/15 px-1.5 py-0.5 rounded">
+                                      {reg.codigo_corto}
+                                    </span>
+                                    <span className="font-semibold text-slate-900 dark:text-white uppercase">
+                                      {reg.descripcion}
+                                    </span>
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                                    {reg.marca} · {reg.modelo_vehiculo} · {reg.motivo_eliminacion}
+                                  </div>
+                                </div>
+                              ) : (
+                                <div>
+                                  <div className="font-semibold uppercase text-slate-900 dark:text-white">
+                                    {reg.proveedor}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate max-w-md">
+                                    {reg.total_renglones} producto(s)
+                                    {reg.notas ? ` · ${reg.notas}` : ''}
+                                  </div>
+                                  {esRecepElim && reg.motivo_eliminacion && (
+                                    <div className="text-[11px] text-amber-700 dark:text-amber-300 mt-0.5">
+                                      Motivo: {reg.motivo_eliminacion}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-3 text-center font-mono font-bold">
+                              {esProductoElim ? (
+                                <span className="text-slate-600 dark:text-slate-300">
+                                  Stock: {reg.stock_al_eliminar}
+                                </span>
+                              ) : (
+                                <span
+                                  className={
+                                    esRecepElim
+                                      ? 'text-rose-600 dark:text-rose-400'
+                                      : 'text-emerald-700 dark:text-emerald-400'
+                                  }
+                                >
+                                  +{reg.total_piezas}
+                                </span>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4 text-right font-mono font-bold whitespace-nowrap">
+                              {esProductoElim ? (
+                                <div>
+                                  <div className="text-slate-900 dark:text-white">
+                                    {formatUSD(reg.precio_detal_usd || 0)}
+                                  </div>
+                                  <div className="text-[11px] font-normal text-slate-500">
+                                    Costo: {formatUSD(reg.costo_usd || 0)}
+                                  </div>
+                                </div>
+                              ) : (
+                                formatUSD(reg.total_costo_usd || 0)
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4 text-center whitespace-nowrap">
+                              {esProductoElim ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEliminadosProductos(removeDeletedProducto(reg.audit_id));
+                                    mostrarToast('Registro de repuesto quitado del historial.', 'success');
+                                  }}
+                                  aria-label="Quitar del historial"
+                                  title="Quitar registro"
+                                  className="w-9 h-9 bg-rose-50 hover:bg-rose-100 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 rounded-xl inline-flex items-center justify-center cursor-pointer"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              ) : esRecepElim ? (
+                                <div className="flex items-center justify-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setRecepcionDetalleModal(reg)}
+                                    className="px-2.5 py-1.5 btn-secondary text-xs inline-flex items-center gap-1"
+                                  >
+                                    <Eye className="w-3.5 h-3.5" />
+                                    <span>Ver</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => restaurarRecepcionEliminada(reg)}
+                                    className="px-2.5 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <RotateCcw className="w-3.5 h-3.5" />
+                                    <span>Restaurar</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEliminadosRecepciones(removeDeletedRecepcion(reg.audit_id));
+                                      mostrarToast('Eliminado definitivo de la papelera.', 'success');
+                                    }}
+                                    aria-label="Borrar definitivo"
+                                    className="w-9 h-9 bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 rounded-xl inline-flex items-center justify-center cursor-pointer"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </div>
+                              ) : (
+                                <div className="flex items-center justify-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setRecepcionDetalleModal(reg)}
+                                    className="px-2.5 py-1.5 btn-secondary text-xs inline-flex items-center gap-1"
+                                  >
+                                    <Eye className="w-3.5 h-3.5" />
+                                    <span>Detalle</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => solicitarEliminarRecepcion(reg)}
+                                    aria-label="Eliminar recepción"
+                                    title="Eliminar / Anular recepción"
+                                    className="w-9 h-9 bg-rose-50 hover:bg-rose-100 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 rounded-xl inline-flex items-center justify-center cursor-pointer"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Cards Teléfono / Tablet */}
+                <div className="lg:hidden p-3 grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {registrosHistPaginados.map((reg) => {
+                    const esProductoElim = reg.tipo_audit === 'producto_eliminado';
+                    const esRecepElim = reg.tipo_audit === 'recepcion_eliminada';
+                    return (
+                      <div key={reg.audit_id} className="surface-muted p-4 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase ${
+                              esProductoElim
+                                ? 'bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                : esRecepElim
+                                  ? 'bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                  : 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            }`}
+                          >
+                            {esProductoElim
+                              ? 'Repuesto eliminado'
+                              : esRecepElim
+                                ? 'Entrada eliminada'
+                                : 'Entrada activa'}
+                          </span>
+                          <span className="text-[11px] font-mono text-slate-500">
+                            {formatDate(reg.eliminado_en || reg.fechaHoraRegistro || reg.fecha)}
+                          </span>
+                        </div>
+
+                        {esProductoElim ? (
+                          <div>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-mono font-bold text-xs text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-500/15 px-1.5 py-0.5 rounded">
+                                {reg.codigo_corto}
+                              </span>
+                              <span className="text-xs font-semibold text-slate-900 dark:text-white uppercase">
+                                {reg.descripcion}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-500 mt-1">
+                              Stock al eliminar: {reg.stock_al_eliminar} · Venta:{' '}
+                              {formatUSD(reg.precio_detal_usd || 0)}
+                            </p>
+                          </div>
+                        ) : (
+                          <div>
+                            <p className="font-semibold text-sm uppercase text-slate-900 dark:text-white">
+                              {reg.proveedor}
+                            </p>
+                            <p className="text-xs text-slate-500 dark:text-slate-400">
+                              {reg.total_renglones} producto(s) · +{reg.total_piezas} un. ·{' '}
+                              <strong className="font-mono text-slate-900 dark:text-white">
+                                {formatUSD(reg.total_costo_usd || 0)}
+                              </strong>
+                            </p>
+                            {esRecepElim && reg.motivo_eliminacion && (
+                              <p className="text-[11px] text-amber-700 dark:text-amber-300 mt-1">
+                                Motivo: {reg.motivo_eliminacion}
+                              </p>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center justify-end gap-1.5 pt-2 border-t border-slate-200/70 dark:border-white/[0.06]">
+                          {esProductoElim ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEliminadosProductos(removeDeletedProducto(reg.audit_id));
+                                mostrarToast('Registro quitado.', 'success');
+                              }}
+                              className="px-3 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-xs font-semibold cursor-pointer"
+                            >
+                              Quitar
+                            </button>
+                          ) : esRecepElim ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setRecepcionDetalleModal(reg)}
+                                className="px-3 py-1.5 btn-secondary text-xs"
+                              >
+                                Ver
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => restaurarRecepcionEliminada(reg)}
+                                className="px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-xs font-semibold cursor-pointer"
+                              >
+                                Restaurar
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEliminadosRecepciones(removeDeletedRecepcion(reg.audit_id));
+                                  mostrarToast('Eliminado definitivo.', 'success');
+                                }}
+                                className="px-2.5 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-xs font-semibold cursor-pointer"
+                              >
+                                Borrar
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setRecepcionDetalleModal(reg)}
+                                className="px-3 py-1.5 btn-secondary text-xs"
+                              >
+                                Ver detalle
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => solicitarEliminarRecepcion(reg)}
+                                className="px-3 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-xs font-semibold cursor-pointer"
+                              >
+                                Eliminar
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </div>
+
+          <PaginationBar
+            paginaActual={paginaHist}
+            totalPaginas={totalPaginasHist}
+            totalItems={totalHistItems}
+            itemsPorPagina={porPaginaHist}
+            onChangePagina={setPaginaHist}
+            onChangeItemsPorPagina={setPorPaginaHist}
+            opcionesItemsPorPagina={[10, 25, 50]}
+            etiquetaItem="registros"
+          />
+        </div>
+      )}
 
       {abierto && isMobile && (
         <div

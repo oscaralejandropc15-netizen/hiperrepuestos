@@ -17,7 +17,8 @@ import {
   Camera,
   DollarSign,
 } from 'lucide-react';
-import { parseVenezuelanNumber } from '../lib/formatters';
+import { formatUSD, formatNumber, parseVenezuelanNumber } from '../lib/formatters';
+import { recordDeletedProducto } from '../lib/auditHistory';
 import { obtenerSublineasParaLinea } from '../lib/clasificacionesRepuestos';
 import {
   obtenerMarcaVehiculo,
@@ -1142,6 +1143,7 @@ export default function AdminDashboard({ tasaBCV, onVolverAlMostrador }) {
     try {
       const { error } = await supabase.from('productos').delete().eq('id', repuestoAEliminar.id);
       if (error) throw error;
+      recordDeletedProducto(repuestoAEliminar);
       mostrarNotificacion(`Repuesto ${repuestoAEliminar.codigo_corto} eliminado.`, 'warning');
       setRepuestoAEliminar(null);
       invalidateCatalogoCache();

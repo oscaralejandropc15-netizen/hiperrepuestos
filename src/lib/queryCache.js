@@ -12,21 +12,93 @@ export const PRODUCTOS_LIST_COLUMNS =
   'id, codigo_corto, referencia, descripcion, linea, sublinea, marca, marca_producto, modelo_vehiculo, unidad, medidas, imagen_url, costo_usd, precio_detal_usd, aplica_iva, stock, ubicacion_fisica, updated_at';
 
 export const GUIAS_HISTORIAL_COLUMNS =
-  '*, items:items_guia(id, cantidad, descripcion, precio_unitario_usd)';
+  '*, items:items_guia(id, producto_id, cantidad, descripcion, precio_unitario_usd)';
 
 const CATALOGO_CACHE_KEY = 'catalogo:productos';
 const CORRELATIVO_CACHE_KEY = 'correlativo:siguiente';
 const HISTORIAL_CACHE_KEY = 'historial:guias';
+const HISTORIAL_ANULADAS_CACHE_KEY = 'historial:anuladas';
 const CXC_CACHE_KEY = 'cxc:lista';
 
 const DEFAULT_CATALOGO_LIMIT = 1000;
-const CATALOGO_TTL_MS = 10 * 60 * 1000;
+const CATALOGO_SOFT_TTL_MS = 2 * 60 * 1000;
+const CATALOGO_HARD_TTL_MS = 12 * 60 * 60 * 1000;
 const CORRELATIVO_TTL_MS = 3 * 60 * 1000;
+const ANULADAS_TTL_MS = 10 * 60 * 1000;
+const CXC_TTL_MS = 5 * 60 * 1000;
+const CATALOGO_LOCAL_KEY = 'hr_sb_catalogo_v2';
 const SESSION_CACHE_PREFIX = 'hr_sb_cache_v1:';
-const SESSION_PERSISTED_KEYS = new Set([CATALOGO_CACHE_KEY, CORRELATIVO_CACHE_KEY]);
+const SESSION_PERSISTED_PREFIXES = ['correlativo:', 'historial:', 'cxc:'];
+
+function isSessionPersistedKey(key) {
+  return SESSION_PERSISTED_PREFIXES.some((prefix) => String(key).startsWith(prefix));
+}
+
+function readLocalCatalogoEntry() {
+  if (typeof window === 'undefined' || !window.localStorage) return null;
+  try {
+    const raw = window.localStorage.getItem(CATALOGO_LOCAL_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed.timestamp !== 'number' || !parsed.data?.items) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalCatalogoEntry(entry) {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const serialized = JSON.stringify(entry);
+    if (serialized.length < 3_500_000) {
+      window.localStorage.setItem(CATALOGO_LOCAL_KEY, serialized);
+    }
+  } catch {
+    // Cuota llena o almacenamiento restringido
+  }
+}
+
+function removeLocalCatalogoEntry() {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.removeItem(CATALOGO_LOCAL_KEY);
+  } catch {
+    // Ignorar
+  }
+}
+
+function computeLocalCatalogoSignature(items = []) {
+  let maxUpdatedRaw = '';
+  let maxTime = -1;
+  for (const it of items) {
+    if (!it?.updated_at) continue;
+    const t = new Date(it.updated_at).getTime();
+    if (!isNaN(t) && t >= maxTime) {
+      maxTime = t;
+      maxUpdatedRaw = it.updated_at;
+    }
+  }
+  return `${items.length}|${maxUpdatedRaw}`;
+}
+
+async function fetchRemoteCatalogoSignature() {
+  try {
+    const { count, data, error } = await supabase
+      .from('productos')
+      .select('updated_at', { count: 'exact' })
+      .order('updated_at', { ascending: false, nullsFirst: false })
+      .limit(1);
+
+    if (error) return null;
+    return `${count ?? 0}|${data?.[0]?.updated_at || ''}`;
+  } catch {
+    return null;
+  }
+}
 
 function readSessionEntry(key) {
-  if (!SESSION_PERSISTED_KEYS.has(key) || typeof window === 'undefined' || !window.sessionStorage) {
+  if (!isSessionPersistedKey(key) || typeof window === 'undefined' || !window.sessionStorage) {
     return null;
   }
   try {
@@ -41,7 +113,7 @@ function readSessionEntry(key) {
 }
 
 function writeSessionEntry(key, entry) {
-  if (!SESSION_PERSISTED_KEYS.has(key) || typeof window === 'undefined' || !window.sessionStorage) {
+  if (!isSessionPersistedKey(key) || typeof window === 'undefined' || !window.sessionStorage) {
     return;
   }
   try {
@@ -110,6 +182,7 @@ export function invalidateCache(prefixOrKey) {
   if (!prefixOrKey) {
     cacheStore.clear();
     removeSessionEntries(null);
+    removeLocalCatalogoEntry();
     return;
   }
   for (const k of cacheStore.keys()) {
@@ -117,17 +190,20 @@ export function invalidateCache(prefixOrKey) {
       cacheStore.delete(k);
     }
   }
+  if (prefixOrKey === CATALOGO_CACHE_KEY || CATALOGO_CACHE_KEY.startsWith(prefixOrKey)) {
+    removeLocalCatalogoEntry();
+  }
   removeSessionEntries(prefixOrKey);
 }
 
 export function getCachedCatalogoSync() {
   const now = Date.now();
   const entry = cacheStore.get(CATALOGO_CACHE_KEY);
-  if (entry && now - entry.timestamp < CATALOGO_TTL_MS) {
+  if (entry && now - entry.timestamp < CATALOGO_HARD_TTL_MS) {
     return entry.data || null;
   }
-  const persisted = readSessionEntry(CATALOGO_CACHE_KEY);
-  if (persisted && now - persisted.timestamp < CATALOGO_TTL_MS) {
+  const persisted = readLocalCatalogoEntry();
+  if (persisted && now - persisted.timestamp < CATALOGO_HARD_TTL_MS) {
     cacheStore.set(CATALOGO_CACHE_KEY, persisted);
     return persisted.data || null;
   }
@@ -135,13 +211,41 @@ export function getCachedCatalogoSync() {
 }
 
 /**
- * Carga única compartida del catálogo de repuestos entre POS, Inventario y Recepción.
- * Evita descargas repetidas al cambiar de pestaña y permite búsqueda instantánea local.
+ * Carga única compartida del catálogo con validación ligera (~120 bytes) contra localStorage
+ * para evitar re-descargar todos los productos y fotos al abrir o recargar la app.
  */
 export async function getCatalogoCached({ force = false } = {}) {
-  return fetchWithCache(
-    CATALOGO_CACHE_KEY,
-    async () => {
+  const now = Date.now();
+  const cachedLocal = !force
+    ? cacheStore.get(CATALOGO_CACHE_KEY) || readLocalCatalogoEntry()
+    : null;
+
+  if (!force && cachedLocal && now - cachedLocal.timestamp < CATALOGO_SOFT_TTL_MS) {
+    cacheStore.set(CATALOGO_CACHE_KEY, cachedLocal);
+    return cachedLocal.data;
+  }
+
+  if (inFlightStore.has(CATALOGO_CACHE_KEY)) {
+    return inFlightStore.get(CATALOGO_CACHE_KEY);
+  }
+
+  const promise = (async () => {
+    try {
+      if (
+        !force &&
+        cachedLocal &&
+        cachedLocal.signature &&
+        now - cachedLocal.timestamp < CATALOGO_HARD_TTL_MS
+      ) {
+        const remoteSig = await fetchRemoteCatalogoSignature();
+        if (remoteSig && remoteSig === cachedLocal.signature) {
+          const refreshed = { ...cachedLocal, timestamp: Date.now() };
+          cacheStore.set(CATALOGO_CACHE_KEY, refreshed);
+          writeLocalCatalogoEntry(refreshed);
+          return refreshed.data;
+        }
+      }
+
       const { data, error } = await supabase
         .from('productos')
         .select(PRODUCTOS_LIST_COLUMNS)
@@ -151,13 +255,24 @@ export async function getCatalogoCached({ force = false } = {}) {
 
       if (error) throw error;
       const items = data || [];
-      return {
+      const payload = {
         items,
         isTruncated: items.length >= DEFAULT_CATALOGO_LIMIT,
       };
-    },
-    { ttlMs: CATALOGO_TTL_MS, force }
-  );
+      const signature = payload.isTruncated
+        ? (await fetchRemoteCatalogoSignature()) || computeLocalCatalogoSignature(items)
+        : computeLocalCatalogoSignature(items);
+      const entry = { data: payload, signature, timestamp: Date.now() };
+      cacheStore.set(CATALOGO_CACHE_KEY, entry);
+      writeLocalCatalogoEntry(entry);
+      return payload;
+    } finally {
+      inFlightStore.delete(CATALOGO_CACHE_KEY);
+    }
+  })();
+
+  inFlightStore.set(CATALOGO_CACHE_KEY, promise);
+  return promise;
 }
 
 export function invalidateCatalogoCache() {
@@ -201,7 +316,7 @@ export function invalidateCorrelativoCache() {
 /**
  * Historial reciente acotado por defecto (100 registros) para ahorrar Egress en Plan Gratis.
  */
-export async function getHistorialCached({ force = false, limit = 100 } = {}) {
+export async function getHistorialCached({ force = false, limit = 50 } = {}) {
   const key = `${HISTORIAL_CACHE_KEY}:${limit}`;
   return fetchWithCache(
     key,
@@ -224,6 +339,37 @@ export function invalidateHistorialCache() {
 }
 
 /**
+ * Consulta ventas marcadas como anuladas en Supabase bajo demanda al abrir la pestaña Eliminados.
+ */
+export async function getVentasAnuladasCached({ force = false, limit = 50 } = {}) {
+  return fetchWithCache(
+    `${HISTORIAL_ANULADAS_CACHE_KEY}:${limit}`,
+    async () => {
+      try {
+        const { data, error } = await supabase
+          .from('ventas')
+          .select(
+            'id, numero_control, tipo_documento, metodo_pago, subtotal_usd, recargo_cashea_usd, monto_iva_usd, total_usd, tasa_bcv, total_bs, estado, cliente_nombre, cliente_cedula_rif, cliente_telefono, observaciones, created_at, updated_at, items:ventas_items(id, producto_id, codigo_corto, cantidad, descripcion, precio_unitario_usd)'
+          )
+          .eq('estado', 'anulado')
+          .order('updated_at', { ascending: false })
+          .limit(limit);
+
+        if (error) return [];
+        return data || [];
+      } catch {
+        return [];
+      }
+    },
+    { ttlMs: ANULADAS_TTL_MS, force }
+  );
+}
+
+export function invalidateVentasAnuladasCache() {
+  invalidateCache(HISTORIAL_ANULADAS_CACHE_KEY);
+}
+
+/**
  * Cuentas por cobrar acotadas y cacheadas.
  */
 export async function getCuentasCobrarCached({ force = false } = {}) {
@@ -235,7 +381,7 @@ export async function getCuentasCobrarCached({ force = false } = {}) {
           .from('cuentas_cobrar')
           .select('*')
           .order('created_at', { ascending: false })
-          .limit(150),
+          .limit(100),
         supabase
           .from('ventas')
           .select(
@@ -243,7 +389,7 @@ export async function getCuentasCobrarCached({ force = false } = {}) {
           )
           .or('metodo_pago.ilike.%Crédito%,metodo_pago.ilike.%credito%')
           .order('created_at', { ascending: false })
-          .limit(150),
+          .limit(100),
       ]);
 
       const cxcData = cxcRes.data || [];
@@ -281,7 +427,7 @@ export async function getCuentasCobrarCached({ force = false } = {}) {
 
       return listaFinal;
     },
-    { ttlMs: CORRELATIVO_TTL_MS, force }
+    { ttlMs: CXC_TTL_MS, force }
   );
 }
 
