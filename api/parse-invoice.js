@@ -2,7 +2,13 @@ const DEFAULT_SUPABASE_URL = 'https://rlwugrqpavdxwrubvqym.supabase.co';
 const DEFAULT_SUPABASE_ANON_KEY =
   'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJsd3VncnFwYXZkeHdydWJ2cXltIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTM4OTI1NDIsImV4cCI6MjEwOTQ2ODU0Mn0.88PwIDvhQn7KeHUlNBjZNxkfzBRXvUvXBCKbKfTUQsc';
 
-const GEMINI_MODELS = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'];
+const DEFAULT_GEMINI_MODELS = [
+  'gemini-3.8-flash',
+  'gemini-4-hydrogen',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-2.5-flash',
+];
 
 const RESPONSE_SCHEMA = {
   type: 'OBJECT',
@@ -103,57 +109,163 @@ function normalizeImageParts(images = []) {
   return parts;
 }
 
-async function callGeminiWithFallback(apiKey, parts) {
-  let lastError = null;
-  for (const model of GEMINI_MODELS) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        systemInstruction: {
-          parts: [{ text: SYSTEM_PROMPT }],
+async function requestGeminiModel(apiKey, model, parts) {
+  const cleanModel = String(model || '').replace(/^models\//, '').trim();
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanModel)}:generateContent`;
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': apiKey,
+    },
+    body: JSON.stringify({
+      systemInstruction: {
+        parts: [{ text: SYSTEM_PROMPT }],
+      },
+      contents: [
+        {
+          role: 'user',
+          parts,
         },
-        contents: [
-          {
-            role: 'user',
-            parts,
-          },
-        ],
-        generationConfig: {
-          temperature: 0.1,
-          responseMimeType: 'application/json',
-          responseSchema: RESPONSE_SCHEMA,
-        },
-      }),
-    });
+      ],
+      generationConfig: {
+        temperature: 0.1,
+        responseMimeType: 'application/json',
+        responseSchema: RESPONSE_SCHEMA,
+      },
+    }),
+  });
 
-    if (response.ok) {
-      const data = await response.json();
-      const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-      if (!rawText) {
-        throw new Error('Gemini no devolvió contenido legible para esta factura.');
-      }
-      return { parsed: JSON.parse(rawText), model };
+  if (response.ok) {
+    const data = await response.json();
+    const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (!rawText) {
+      throw new Error('Gemini no devolvió contenido legible para esta factura.');
     }
+    const cleaned = String(rawText)
+      .trim()
+      .replace(/^```json\s*/i, '')
+      .replace(/```$/i, '')
+      .trim();
+    return { ok: true, parsed: JSON.parse(cleaned), model: cleanModel };
+  }
 
-    const errBody = await response.text().catch(() => '');
-    lastError = { status: response.status, body: errBody };
-    // Reintentar otro modelo solo si el modelo no existe o alcanzó cuota temporal
-    if (response.status !== 404 && response.status !== 429 && response.status !== 503) {
+  const errBody = await response.text().catch(() => '');
+  let detail = '';
+  try {
+    detail = JSON.parse(errBody)?.error?.message || '';
+  } catch {
+    detail = '';
+  }
+  return { ok: false, status: response.status, detail };
+}
+
+async function discoverAvailableGeminiModels(apiKey) {
+  try {
+    const resp = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
+      method: 'GET',
+      headers: { 'x-goog-api-key': apiKey },
+    });
+    if (!resp.ok) return [];
+    const data = await resp.json();
+    const models = Array.isArray(data?.models) ? data.models : [];
+
+    const candidates = models
+      .filter((m) => {
+        const methods = m.supportedGenerationMethods || [];
+        if (!methods.includes('generateContent')) return false;
+        const name = String(m.name || '').toLowerCase();
+        if (!name.includes('gemini')) return false;
+        if (
+          name.includes('embedding') ||
+          name.includes('tts') ||
+          name.includes('audio') ||
+          name.includes('image') ||
+          name.includes('robotics') ||
+          name.includes('veo') ||
+          name.includes('imagen') ||
+          name.includes('-pro') ||
+          name.includes('ultra')
+        ) {
+          return false;
+        }
+        return name.includes('flash') || name.includes('hydrogen') || name.includes('lite');
+      })
+      .map((m) => String(m.name || '').replace(/^models\//, ''))
+      .filter(Boolean)
+      .sort((a, b) => {
+        const score = (id) => {
+          const low = id.toLowerCase();
+          const numMatch = low.match(/gemini-(\d+(?:\.\d+)?)/);
+          const ver = numMatch ? parseFloat(numMatch[1]) : 1;
+          const tierBoost = low.includes('lite') ? 0 : 10;
+          const stableBoost = low.includes('exp') || low.includes('preview') ? -1 : 1;
+          return tierBoost + ver + stableBoost;
+        };
+        return score(b) - score(a);
+      });
+
+    return candidates;
+  } catch {
+    return [];
+  }
+}
+
+async function callGeminiWithFallback(apiKey, parts) {
+  const tried = new Set();
+  let lastError = null;
+
+  const tryCandidate = async (modelName) => {
+    const m = String(modelName || '').replace(/^models\//, '').trim();
+    if (!m || tried.has(m)) return null;
+    tried.add(m);
+    const res = await requestGeminiModel(apiKey, m, parts);
+    if (res.ok) return res;
+    lastError = res;
+    return null;
+  };
+
+  for (const model of DEFAULT_GEMINI_MODELS) {
+    const hit = await tryCandidate(model);
+    if (hit) return hit;
+    if (lastError && lastError.status !== 404 && lastError.status !== 429 && lastError.status !== 503) {
       break;
+    }
+  }
+
+  // Si los alias conocidos devolvieron 404/429, consultar dinámicamente los modelos activos de la API Key
+  if (!lastError || lastError.status === 404 || lastError.status === 429 || lastError.status === 503) {
+    const discovered = await discoverAvailableGeminiModels(apiKey);
+    for (const model of discovered) {
+      const hit = await tryCandidate(model);
+      if (hit) return hit;
+      if (lastError && lastError.status !== 404 && lastError.status !== 429 && lastError.status !== 503) {
+        break;
+      }
     }
   }
 
   const status = lastError?.status || 502;
   if (status === 429) {
     throw Object.assign(
-      new Error('Se alcanzó temporalmente el límite gratuito por minuto/día de Gemini. Espera unos segundos o carga manualmente.'),
+      new Error(
+        'Se alcanzó temporalmente el límite gratuito por minuto/día de Gemini. Espera unos segundos o carga manualmente.'
+      ),
       { status: 429 }
     );
   }
+  if (status === 400 || status === 403) {
+    throw Object.assign(
+      new Error(
+        `Error de API Gemini (${status})${lastError?.detail ? `: ${lastError.detail}` : '. Verifica que tu GEMINI_API_KEY sea válida.'}`
+      ),
+      { status: 400 }
+    );
+  }
   throw Object.assign(
-    new Error(`Error en lector de factura (${status}). Revisa que la imagen o PDF esté legible.`),
+    new Error(
+      `Error en lector de factura (${status})${lastError?.detail ? `: ${lastError.detail}` : '. Revisa que la imagen o PDF esté legible.'}`
+    ),
     { status: 502 }
   );
 }
@@ -169,7 +281,7 @@ export default async function handler(req, res) {
     return res.status(auth.status).json({ error: auth.error });
   }
 
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) {
     return res.status(503).json({
       error:
