@@ -673,7 +673,7 @@ export default function ModuloIngresoMercancia({
     }
   };
 
-  const aplicarImportacionFactura = (payload) => {
+  const aplicarImportacionFactura = async (payload) => {
     const filas = payload?.filas || [];
     if (filas.length === 0) return;
 
@@ -697,11 +697,21 @@ export default function ModuloIngresoMercancia({
       buscando: false,
     }));
 
+    if (payload.nuevosCreadosCount > 0) {
+      invalidateCatalogoCache();
+      await recargarCatalogoLocal(true);
+      if (typeof cargarInventario === 'function') {
+        cargarInventario();
+      }
+    }
+
     setRenglones(nuevosRenglones);
     setNotificacionExito(null);
     setModalImportadorAbierto(false);
     mostrarToast(
-      `${nuevosRenglones.length} producto(s) cargados desde la factura. Revisa y pulsa Finalizar recepción masiva.`,
+      payload.nuevosCreadosCount > 0
+        ? `${nuevosRenglones.length} producto(s) cargados (${payload.nuevosCreadosCount} nuevo(s) creado(s) en catálogo). Pulsa Finalizar recepción masiva para sumar stock.`
+        : `${nuevosRenglones.length} producto(s) cargados desde la factura. Revisa y pulsa Finalizar recepción masiva.`,
       'success'
     );
   };

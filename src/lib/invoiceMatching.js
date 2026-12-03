@@ -43,24 +43,6 @@ const GENERIC_PART_WORDS = new Set([
   'ATS', 'VOLKER', 'TRENDER', 'TREND', 'MOOG', 'KAIZEN', 'HYTEC', 'RGA', 'ANCOV',
 ]);
 
-const PART_SYNONYM_GROUPS = [
-  ['AMORT', 'AMORTIGUADOR', 'AMORTIGUADORES'],
-  ['LAPIZ', 'ESTAB', 'ESTABILIZADOR', 'ESTABILIZADORA', 'BIELLETA'],
-  ['ESPI', 'ESPIRAL', 'ESPIRALES', 'RESORTE'],
-  ['ROTULA', 'ROTULAS'],
-  ['TERMINAL', 'TERMINALES'],
-  ['PASTILLA', 'PASTILLAS', 'FRENO'],
-  ['RODAMIENTO', 'ROLINERA', 'CUBO', 'MOZO'],
-  ['BASE', 'SOPORTE'],
-];
-
-function getPartGroup(tok) {
-  for (let i = 0; i < PART_SYNONYM_GROUPS.length; i++) {
-    if (PART_SYNONYM_GROUPS[i].includes(tok)) return i;
-  }
-  return -1;
-}
-
 function tokenizeText(text = '') {
   return String(text || '')
     .normalize('NFD')
@@ -75,12 +57,8 @@ function splitTokens(text = '') {
   const all = tokenizeText(text);
   const partTokens = [];
   const vehicleTokens = [];
-  const partGroups = new Set();
 
   for (const tok of all) {
-    const grp = getPartGroup(tok);
-    if (grp >= 0) partGroups.add(grp);
-
     if (GENERIC_PART_WORDS.has(tok) || /^\d{2}-\d{2}$/.test(tok) || /^\d\.\d$/.test(tok)) {
       partTokens.push(tok);
     } else if (!/^\d{1,2}$/.test(tok)) {
@@ -88,7 +66,29 @@ function splitTokens(text = '') {
     }
   }
 
-  return { all, partTokens, vehicleTokens, partGroups };
+  return { all, partTokens, vehicleTokens };
+}
+
+export function calcularPrecioVentaSugerido(costoUsd, margenPct = 35) {
+  const c = parseFloat(costoUsd) || 0;
+  const m = parseFloat(margenPct);
+  const pct = isNaN(m) ? 35 : m;
+  if (c <= 0) return '';
+  return Number((c * (1 + pct / 100)).toFixed(2));
+}
+
+export function inferirMarcaRepuesto(codigoProveedor = '', proveedor = '') {
+  const cod = normalizeCodigo(codigoProveedor);
+  if (cod.startsWith('ATS-')) return 'ATS';
+  if (cod.startsWith('VK-') || cod.startsWith('VK')) return 'VOLKER';
+  if (cod.startsWith('MOOG-')) return 'MOOG';
+  if (cod.startsWith('TRW-')) return 'TRW';
+  if (cod.startsWith('NGK-')) return 'NGK';
+  if (cod.startsWith('BOSCH-')) return 'BOSCH';
+  if (cod.startsWith('DENSO-')) return 'DENSO';
+  const prov = normalizeProveedor(proveedor);
+  if (prov && prov.includes('VOLKER')) return 'VOLKER';
+  return 'GENÉRICO';
 }
 
 /**
@@ -170,7 +170,11 @@ export function convertirMontoAUsdNeto(
 }
 
 /**
- * Busca el mejor candidato en catálogo evitando falsos positivos entre vehículos o repuestos distintos.
+ * Busca coincidencia ESTRICTA por código (nunca por palabras genéricas ni nombres de vehículo
+ * para evitar sugerir un repuesto equivocado):
+ * 1) Equivalencia aprendida (equivalencias_proveedor)
+ * 2) Coincidencia exacta por codigo_corto o referencia
+ * 3) Código exacto al quitar el prefijo de marca/proveedor (ej. ATS-MB241974 -> MB241974)
  */
 export function matchProductCandidates(
   item,
@@ -179,7 +183,6 @@ export function matchProductCandidates(
 ) {
   const rawCodigo = normalizeCodigo(item?.codigo_proveedor || '');
   const compactCodigo = normalizeCompactCode(rawCodigo);
-  const itemSplit = splitTokens(item?.descripcion || '');
 
   // 1. Equivalencia recordada del proveedor
   if (rawCodigo && equivalenciasMap instanceof Map) {
@@ -190,6 +193,7 @@ export function matchProductCandidates(
         return {
           matchType: 'equivalencia',
           matchedProduct: encontrado,
+          suggestedProduct: null,
           candidates: [encontrado],
         };
       }
@@ -213,81 +217,46 @@ export function matchProductCandidates(
       return {
         matchType: 'exacto',
         matchedProduct: exacto,
+        suggestedProduct: null,
         candidates: [exacto],
       };
     }
   }
 
-  // 3. Puntuación estricta: código parcial válido (sin choque de vehículos) o vehículo + tipo de pieza
-  const strippedNoPrefix = rawCodigo.includes('-')
-    ? normalizeCompactCode(rawCodigo.split('-').slice(1).join(''))
-    : compactCodigo;
-
-  const scored = [];
-  for (const p of productos) {
-    const prodFullText = [p.descripcion, p.modelo_vehiculo].filter(Boolean).join(' ');
-    const prodSplit = splitTokens(prodFullText);
-    const prodVehicleSet = new Set(prodSplit.vehicleTokens);
-
-    // Verificar choque de tipo de repuesto (si ambos especifican grupo distinto, p.ej. AMORT vs LAPIZ)
-    let partCompatible = itemSplit.partGroups.size === 0 || prodSplit.partGroups.size === 0;
-    let samePartGroup = false;
-    for (const g of itemSplit.partGroups) {
-      if (prodSplit.partGroups.has(g)) {
-        partCompatible = true;
-        samePartGroup = true;
+  // 3. Coincidencia exacta del código sin el prefijo inicial (ej. ATS-MB241974 vs MB-241974 / MB241974)
+  if (rawCodigo.includes('-')) {
+    const tailCompact = normalizeCompactCode(rawCodigo.split('-').slice(1).join(''));
+    const hasEnoughDigits = (tailCompact.match(/\d/g) || []).length >= 3;
+    if (tailCompact.length >= 5 && hasEnoughDigits) {
+      const porCodigoSinPrefijo = productos.filter((p) => {
+        const cc1 = normalizeCompactCode(p.codigo_corto);
+        const cc2 = normalizeCompactCode(p.referencia);
+        const c1Tail = String(p.codigo_corto || '').includes('-')
+          ? normalizeCompactCode(String(p.codigo_corto).split('-').slice(1).join(''))
+          : cc1;
+        return (
+          cc1 === tailCompact ||
+          (cc2 && cc2 === tailCompact) ||
+          (c1Tail && c1Tail === tailCompact && c1Tail.length >= 5)
+        );
+      });
+      if (porCodigoSinPrefijo.length === 1) {
+        return {
+          matchType: 'sugerido',
+          matchedProduct: null,
+          suggestedProduct: porCodigoSinPrefijo[0],
+          candidates: porCodigoSinPrefijo,
+        };
+      }
+      if (porCodigoSinPrefijo.length > 1) {
+        return {
+          matchType: 'sugerido',
+          matchedProduct: null,
+          suggestedProduct: null,
+          candidates: porCodigoSinPrefijo.slice(0, 5),
+        };
       }
     }
-
-    // Coincidencia de vehículo/modelo específico (SIGNO, VITARA, CANTER, COROLLA...)
-    let vehicleHits = 0;
-    for (const vt of itemSplit.vehicleTokens) {
-      if (vt.length >= 3 && prodVehicleSet.has(vt)) {
-        vehicleHits += 1;
-      }
-    }
-
-    // Chequear si la parte alfanumérica sin prefijo coincide (ej. K4242085000 en referencia)
-    const pCod = normalizeCompactCode(p.codigo_corto);
-    const pRef = normalizeCompactCode(p.referencia);
-    let codeScore = 0;
-    if (strippedNoPrefix.length >= 5) {
-      if (pCod === strippedNoPrefix || pRef === strippedNoPrefix) {
-        codeScore = 95;
-      } else if (
-        (pRef && pRef.includes(strippedNoPrefix)) ||
-        (pCod && pCod.includes(strippedNoPrefix))
-      ) {
-        // Solo puntuar coincidencia parcial de código si coincide también algún vehículo o tipo de pieza compatible
-        if (vehicleHits > 0 || (itemSplit.vehicleTokens.length === 0 && partCompatible)) {
-          codeScore = 68;
-        }
-      }
-    }
-
-    // Regla clave anti-falsos positivos:
-    // Palabras genéricas (LAPIZ + ESTAB + DEL) por sí solas NUNCA sugieren un repuesto de otro carro.
-    let descScore = 0;
-    if (vehicleHits > 0 && partCompatible) {
-      descScore = vehicleHits * 35 + (samePartGroup ? 25 : 0);
-    }
-
-    const totalScore = codeScore + descScore;
-    if (totalScore >= 60) {
-      scored.push({ product: p, score: totalScore });
-    }
-  }
-
-  scored.sort((a, b) => b.score - a.score);
-  const candidates = scored.slice(0, 5).map((s) => s.product);
-
-  if (candidates.length > 0) {
-    return {
-      matchType: 'sugerido',
-      matchedProduct: scored[0].score >= 95 ? candidates[0] : null,
-      suggestedProduct: candidates[0],
-      candidates,
-    };
   }
 
   return {
@@ -299,7 +268,7 @@ export function matchProductCandidates(
 }
 
 /**
- * Evalúa si un renglón importado tiene descuadre matemático o alerta pendiente.
+ * Evalúa si un renglón importado tiene descuadre matemático, dato inválido o falta destino.
  */
 export function evaluateImportedRowHealth(row) {
   const cant = parseFloat(row.cantidad) || 0;
@@ -322,8 +291,9 @@ export function evaluateImportedRowHealth(row) {
   }
 
   const unacknowledgedNote = Boolean(row.nota_alerta && !row.notaAcknowledged);
+  const invalidNewCode = Boolean(row.modoNuevo && !normalizeCodigo(row.nuevo_codigo || row.codigo_proveedor));
 
-  if (hasInvalidQty || hasInvalidCost || mathMismatch || unacknowledgedNote) {
+  if (hasInvalidQty || hasInvalidCost || mathMismatch || unacknowledgedNote || invalidNewCode) {
     return {
       status: 'rojo',
       hasInvalidQty,
@@ -331,10 +301,11 @@ export function evaluateImportedRowHealth(row) {
       mathMismatch,
       expectedLineTotal,
       unacknowledgedNote,
+      invalidNewCode,
     };
   }
 
-  if (!row.producto_id) {
+  if (!row.producto_id && !row.modoNuevo) {
     return {
       status: 'ambar',
       hasInvalidQty: false,
@@ -342,6 +313,7 @@ export function evaluateImportedRowHealth(row) {
       mathMismatch: false,
       expectedLineTotal,
       unacknowledgedNote: false,
+      invalidNewCode: false,
     };
   }
 
@@ -352,5 +324,6 @@ export function evaluateImportedRowHealth(row) {
     mathMismatch: false,
     expectedLineTotal,
     unacknowledgedNote: false,
+    invalidNewCode: false,
   };
 }

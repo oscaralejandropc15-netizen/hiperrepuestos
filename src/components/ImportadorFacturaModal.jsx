@@ -18,6 +18,7 @@ import {
   Check,
   Eye,
 } from 'lucide-react';
+import { supabase } from '../lib/supabaseClient';
 import { getBackdropProps } from '../lib/modalBackdrop';
 import { formatUSD } from '../lib/formatters';
 import {
@@ -31,11 +32,20 @@ import {
   computeInvoiceHash,
   convertirMontoAUsdNeto,
   extractSearchHints,
+  calcularPrecioVentaSugerido,
+  inferirMarcaRepuesto,
   matchProductCandidates,
   evaluateImportedRowHealth,
 } from '../lib/invoiceMatching';
 
-function SelectorProductoInline({ row, productos, onSelect, onCrearExpress }) {
+function SelectorProductoInline({
+  row,
+  productos,
+  onSelect,
+  onToggleModoNuevo,
+  onUpdateNuevoField,
+  onCrearExpress,
+}) {
   const [busqueda, setBusqueda] = useState('');
   const [abierto, setAbierto] = useState(false);
 
@@ -79,7 +89,7 @@ function SelectorProductoInline({ row, productos, onSelect, onCrearExpress }) {
           </div>
           <button
             type="button"
-            onClick={() => onSelect(null, { editandoProducto: true })}
+            onClick={() => onSelect(null, { editandoProducto: true, modoNuevo: false })}
             className="text-[11px] font-semibold text-slate-500 hover:text-red-600 dark:hover:text-red-400 cursor-pointer shrink-0"
           >
             Cambiar
@@ -115,12 +125,73 @@ function SelectorProductoInline({ row, productos, onSelect, onCrearExpress }) {
     );
   }
 
+  if (row.modoNuevo) {
+    return (
+      <div className="p-2.5 rounded-xl bg-sky-50/70 dark:bg-sky-500/[0.07] border border-sky-200 dark:border-sky-500/25 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11px] font-semibold text-sky-800 dark:text-sky-300">
+            Código no encontrado en catálogo · Se registrará automático al cargar
+          </span>
+          <div className="flex items-center gap-2 text-[11px]">
+            <button
+              type="button"
+              onClick={() => onToggleModoNuevo(false)}
+              className="font-semibold text-slate-600 dark:text-slate-300 hover:text-red-600 cursor-pointer underline"
+            >
+              Buscar existente
+            </button>
+            <button
+              type="button"
+              onClick={() => onCrearExpress(row)}
+              className="font-semibold text-sky-700 dark:text-sky-300 hover:underline cursor-pointer"
+            >
+              Ficha completa
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <div>
+            <label className="block text-[10px] text-slate-500 dark:text-slate-400">
+              Código corto nuevo *
+            </label>
+            <input
+              type="text"
+              autoComplete="off"
+              value={row.nuevo_codigo ?? row.codigo_proveedor ?? ''}
+              onChange={(e) => onUpdateNuevoField('nuevo_codigo', e.target.value.toUpperCase())}
+              placeholder="Ej. ATS-M-022-R"
+              className="input-field h-9 px-2.5 font-mono font-bold text-xs uppercase bg-white dark:bg-[#090d16]"
+            />
+          </div>
+          <div>
+            <label className="block text-[10px] text-slate-500 dark:text-slate-400">
+              Precio venta sugerido ($ USD)
+            </label>
+            <input
+              type="number"
+              min="0"
+              step="0.01"
+              value={row.nuevo_precio_usd ?? ''}
+              onChange={(e) => {
+                onUpdateNuevoField('nuevo_precio_usd', e.target.value);
+                onUpdateNuevoField('precioEditadoManual', true);
+              }}
+              placeholder="0.00"
+              className="input-field h-9 px-2.5 font-mono font-bold text-xs text-right bg-white dark:bg-[#090d16]"
+            />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-1.5">
       {row.suggestedProduct && !row.producto && (
         <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/25 flex items-center justify-between gap-2 flex-wrap">
           <div className="text-[11px] text-amber-900 dark:text-amber-200 min-w-0">
-            <span className="font-semibold">Sugerido:</span>{' '}
+            <span className="font-semibold">Mismo código en catálogo:</span>{' '}
             <strong className="font-mono">{row.suggestedProduct.codigo_corto}</strong> ·{' '}
             <span className="uppercase">{row.suggestedProduct.descripcion}</span>
           </div>
@@ -129,6 +200,7 @@ function SelectorProductoInline({ row, productos, onSelect, onCrearExpress }) {
             onClick={() =>
               onSelect(row.suggestedProduct, {
                 editandoProducto: false,
+                modoNuevo: false,
                 recordarEquivalencia: true,
               })
             }
@@ -154,7 +226,7 @@ function SelectorProductoInline({ row, productos, onSelect, onCrearExpress }) {
               setBusqueda(e.target.value);
               setAbierto(true);
             }}
-            placeholder="Buscar en tu catálogo (ej. signo, vitara, amort)..."
+            placeholder="Buscar en tu catálogo (código o descripción)..."
             className="input-field h-10 sm:h-9 pl-8 pr-8 text-xs"
           />
           {busqueda && (
@@ -170,12 +242,12 @@ function SelectorProductoInline({ row, productos, onSelect, onCrearExpress }) {
         </div>
         <button
           type="button"
-          onClick={() => onCrearExpress(row)}
-          title="Crear repuesto nuevo en inventario"
-          className="h-10 sm:h-9 px-3 btn-secondary text-[11px] inline-flex items-center gap-1 shrink-0 text-red-600 dark:text-red-400"
+          onClick={() => onToggleModoNuevo(true)}
+          title="Registrar automáticamente al cargar"
+          className="h-10 sm:h-9 px-3 btn-secondary text-[11px] inline-flex items-center gap-1 shrink-0 text-sky-700 dark:text-sky-300"
         >
           <Plus className="w-3.5 h-3.5" />
-          <span>Nuevo</span>
+          <span>Crear automático</span>
         </button>
       </div>
 
@@ -212,7 +284,7 @@ function SelectorProductoInline({ row, productos, onSelect, onCrearExpress }) {
           </div>
           {resultados.length === 0 ? (
             <div className="p-2.5 text-[11px] text-slate-500 text-center">
-              Sin coincidencias para «{busqueda}». Usa <strong>+ Nuevo</strong> para registrarlo.
+              Sin coincidencias para «{busqueda}». Usa <strong>+ Crear automático</strong>.
             </div>
           ) : (
             resultados.map((p) => (
@@ -220,7 +292,7 @@ function SelectorProductoInline({ row, productos, onSelect, onCrearExpress }) {
                 key={p.id}
                 type="button"
                 onClick={() => {
-                  onSelect(p, { editandoProducto: false, recordarEquivalencia: true });
+                  onSelect(p, { editandoProducto: false, modoNuevo: false, recordarEquivalencia: true });
                   setAbierto(false);
                 }}
                 className="w-full text-left px-3 py-2 hover:bg-red-50/70 dark:hover:bg-white/[0.05] flex items-center justify-between gap-2 text-xs cursor-pointer"
@@ -285,6 +357,9 @@ export default function ImportadorFacturaModal({
     total_final: 0,
   });
   const [rows, setRows] = useState([]);
+  const [margenNuevos, setMargenNuevos] = useState(35);
+  const [creandoNuevos, setCreandoNuevos] = useState(false);
+  const [errorCreacion, setErrorCreacion] = useState('');
   const [duplicadoInfo, setDuplicadoInfo] = useState(null);
   const [verificandoDup, setVerificandoDup] = useState(false);
   const [migrationMissing, setMigrationMissing] = useState(false);
@@ -302,6 +377,8 @@ export default function ImportadorFacturaModal({
       setProgresoMsg('');
       setErrorAnalisis('');
       setAdvertenciaGeneral('');
+      setErrorCreacion('');
+      setCreandoNuevos(false);
       setDuplicadoInfo(null);
       setRows([]);
     }
@@ -398,6 +475,7 @@ export default function ImportadorFacturaModal({
               ...row,
               producto_id: res.matchedProduct.id,
               producto: res.matchedProduct,
+              modoNuevo: false,
               matchType: res.matchType,
               suggestedProduct: res.suggestedProduct || null,
               candidates: res.candidates,
@@ -478,6 +556,7 @@ export default function ImportadorFacturaModal({
         const match = matchProductCandidates(it, productos, eqMap);
         const codProv = normalizeCodigo(it.codigo_proveedor || '');
         const matched = match.matchedProduct || null;
+        const esNuevoAuto = !matched && !match.suggestedProduct;
 
         return {
           rowId: `imp-${Date.now()}-${idx}`,
@@ -494,6 +573,10 @@ export default function ImportadorFacturaModal({
           mathAcknowledged: false,
           producto_id: matched ? matched.id : '',
           producto: matched,
+          modoNuevo: esNuevoAuto,
+          nuevo_codigo: codProv || `REP-${Date.now().toString().slice(-4)}-${idx + 1}`,
+          nuevo_precio_usd: calcularPrecioVentaSugerido(costoUsd, margenNuevos),
+          precioEditadoManual: false,
           matchType: match.matchType,
           suggestedProduct: match.suggestedProduct || null,
           candidates: match.candidates || [],
@@ -540,15 +623,30 @@ export default function ImportadorFacturaModal({
     setRows((prev) =>
       prev.map((r) => {
         if (r.costoEditadoManual) return r;
+        const nextUsd = convertirMontoAUsdNeto(r.raw_costo_unitario, {
+          monedaFactura: nextMoneda,
+          incluyeIva: nextIva,
+          tasaBcv: tasaNum,
+        });
         return {
           ...r,
-          costo_unitario_usd: convertirMontoAUsdNeto(r.raw_costo_unitario, {
-            monedaFactura: nextMoneda,
-            incluyeIva: nextIva,
-            tasaBcv: tasaNum,
-          }),
+          costo_unitario_usd: nextUsd,
+          ...(r.modoNuevo && !r.precioEditadoManual
+            ? { nuevo_precio_usd: calcularPrecioVentaSugerido(nextUsd, margenNuevos) }
+            : {}),
         };
       })
+    );
+  };
+
+  const cambiarMargenNuevosGlobal = (pct) => {
+    setMargenNuevos(pct);
+    setRows((prev) =>
+      prev.map((r) =>
+        r.modoNuevo && !r.precioEditadoManual
+          ? { ...r, nuevo_precio_usd: calcularPrecioVentaSugerido(r.costo_unitario_usd, pct) }
+          : r
+      )
     );
   };
 
@@ -559,6 +657,7 @@ export default function ImportadorFacturaModal({
   const resumenEvaluado = useMemo(() => {
     let rojas = 0;
     let sinVincular = 0;
+    let nuevosAuto = 0;
     let incluidas = 0;
     let sumaCant = 0;
     let sumaBrutoDoc = 0;
@@ -569,7 +668,8 @@ export default function ImportadorFacturaModal({
       if (r.incluir) {
         incluidas += 1;
         if (health.status === 'rojo') rojas += 1;
-        if (!r.producto_id) sinVincular += 1;
+        if (!r.producto_id && !r.modoNuevo) sinVincular += 1;
+        if (!r.producto_id && r.modoNuevo) nuevosAuto += 1;
         const cantVal = parseFloat(r.cantidad) || 0;
         const usdVal = parseFloat(r.costo_unitario_usd) || 0;
         const unitEnMonedaDoc = r.costoEditadoManual
@@ -586,6 +686,7 @@ export default function ImportadorFacturaModal({
       evaluated,
       rojas,
       sinVincular,
+      nuevosAuto,
       incluidas,
       sumaCant: Math.round(sumaCant * 100) / 100,
       sumaBrutoDoc: Math.round(sumaBrutoDoc * 100) / 100,
@@ -603,14 +704,144 @@ export default function ImportadorFacturaModal({
 
   const puedeImportar =
     step === 'review' &&
+    !creandoNuevos &&
     !duplicadoInfo?.duplicado &&
     resumenEvaluado.incluidas > 0 &&
     resumenEvaluado.rojas === 0 &&
     resumenEvaluado.sinVincular === 0;
 
-  const confirmarYCargar = () => {
+  const confirmarYCargar = async () => {
     if (!puedeImportar) return;
-    const filasFinales = resumenEvaluado.evaluated.filter((r) => r.incluir && r.producto);
+    setErrorCreacion('');
+
+    const incluidas = resumenEvaluado.evaluated.filter((r) => r.incluir);
+    const filasExistentes = incluidas.filter((r) => r.producto_id && r.producto);
+    const filasNuevas = incluidas.filter((r) => !r.producto_id && r.modoNuevo);
+
+    let nuevosCreadosCount = 0;
+    const productoPorRowId = new Map();
+
+    if (filasNuevas.length > 0) {
+      setCreandoNuevos(true);
+      try {
+        const catalogoPorCod = new Map(
+          productos.map((p) => [normalizeCodigo(p.codigo_corto), p])
+        );
+        const aInsertarMap = new Map();
+        const ahoraISO = new Date().toISOString();
+
+        for (const r of filasNuevas) {
+          const cod = normalizeCodigo(r.nuevo_codigo || r.codigo_proveedor);
+          const yaEnCatalogo = catalogoPorCod.get(cod);
+          if (yaEnCatalogo) {
+            productoPorRowId.set(r.rowId, yaEnCatalogo);
+            continue;
+          }
+          if (!aInsertarMap.has(cod)) {
+            const costoUsd = parseFloat(r.costo_unitario_usd) || 0;
+            const precioVenta =
+              parseFloat(r.nuevo_precio_usd) > 0
+                ? Number(parseFloat(r.nuevo_precio_usd).toFixed(2))
+                : calcularPrecioVentaSugerido(costoUsd, margenNuevos) || 0;
+            const marca = inferirMarcaRepuesto(r.codigo_proveedor || cod, proveedor);
+
+            aInsertarMap.set(cod, {
+              codigo_corto: cod,
+              referencia: r.codigo_proveedor || cod,
+              descripcion: (r.descripcion_proveedor || cod).toUpperCase(),
+              marca,
+              marca_producto: marca,
+              modelo_vehiculo: 'Universal',
+              linea: 'General',
+              sublinea: 'General',
+              unidad: 'UND',
+              costo_usd: costoUsd,
+              precio_detal_usd: precioVenta,
+              precio_taller_usd: precioVenta,
+              precio_mayor_usd: precioVenta,
+              stock: 0,
+              aplica_iva: true,
+              recien_llegado: true,
+              updated_at: ahoraISO,
+            });
+          }
+        }
+
+        const payloads = Array.from(aInsertarMap.values());
+        if (payloads.length > 0) {
+          const { data: insertados, error: errIns } = await supabase
+            .from('productos')
+            .insert(payloads)
+            .select();
+
+          if (errIns) {
+            if (errIns.code === '23505') {
+              const cods = payloads.map((p) => p.codigo_corto);
+              const { data: existentes } = await supabase
+                .from('productos')
+                .select('*')
+                .in('codigo_corto', cods);
+              const existMap = new Map(
+                (existentes || []).map((p) => [normalizeCodigo(p.codigo_corto), p])
+              );
+              const faltantes = payloads.filter((p) => !existMap.has(normalizeCodigo(p.codigo_corto)));
+              let creadosRest = [];
+              if (faltantes.length > 0) {
+                const { data: insRest, error: errRest } = await supabase
+                  .from('productos')
+                  .insert(faltantes)
+                  .select();
+                if (errRest) throw errRest;
+                creadosRest = insRest || [];
+              }
+              [...(existentes || []), ...creadosRest].forEach((p) =>
+                catalogoPorCod.set(normalizeCodigo(p.codigo_corto), p)
+              );
+              nuevosCreadosCount = creadosRest.length;
+            } else {
+              throw errIns;
+            }
+          } else {
+            (insertados || []).forEach((p) =>
+              catalogoPorCod.set(normalizeCodigo(p.codigo_corto), p)
+            );
+            nuevosCreadosCount = (insertados || []).length;
+          }
+        }
+
+        for (const r of filasNuevas) {
+          if (!productoPorRowId.has(r.rowId)) {
+            const cod = normalizeCodigo(r.nuevo_codigo || r.codigo_proveedor);
+            const resolved = catalogoPorCod.get(cod);
+            if (!resolved) {
+              throw new Error(`No se pudo resolver el repuesto nuevo ${cod}.`);
+            }
+            productoPorRowId.set(r.rowId, resolved);
+          }
+        }
+      } catch (err) {
+        setErrorCreacion(
+          err?.message || 'Error creando repuestos nuevos en catálogo. Revisa los códigos.'
+        );
+        setCreandoNuevos(false);
+        return;
+      } finally {
+        setCreandoNuevos(false);
+      }
+    }
+
+    const filasFinales = [
+      ...filasExistentes,
+      ...filasNuevas.map((r) => {
+        const prod = productoPorRowId.get(r.rowId);
+        return {
+          ...r,
+          producto_id: prod.id,
+          producto: prod,
+        };
+      }),
+    ];
+
     const equivalencias = filasFinales
       .filter((r) => r.recordarEquivalencia && r.codigo_proveedor && r.producto_id)
       .map((r) => ({
@@ -619,7 +850,7 @@ export default function ImportadorFacturaModal({
         producto_id: r.producto_id,
       }));
 
-    onConfirmarImportacion({
+    await onConfirmarImportacion({
       proveedor: proveedor.trim(),
       numero_documento: normalizeCodigo(numeroDocumento),
       fecha_documento: fechaDocumento,
@@ -629,6 +860,7 @@ export default function ImportadorFacturaModal({
       firma_hash: firmaHashActual,
       filas: filasFinales,
       equivalencias,
+      nuevosCreadosCount,
     });
   };
 
@@ -989,13 +1221,49 @@ export default function ImportadorFacturaModal({
                       {resumenEvaluado.rojas} alerta(s) roja(s)
                     </span>
                   )}
+                  {resumenEvaluado.nuevosAuto > 0 && (
+                    <span className="px-2 py-0.5 rounded-md bg-sky-100 dark:bg-sky-500/20 text-sky-800 dark:text-sky-300 text-[11px]">
+                      {resumenEvaluado.nuevosAuto} nuevo(s) al cargar
+                    </span>
+                  )}
                   {resumenEvaluado.sinVincular > 0 && (
                     <span className="px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300 text-[11px]">
-                      {resumenEvaluado.sinVincular} sin vincular
+                      {resumenEvaluado.sinVincular} por elegir
                     </span>
                   )}
                 </div>
               </div>
+
+              {resumenEvaluado.nuevosAuto > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 rounded-xl bg-sky-50/70 dark:bg-sky-500/[0.06] border border-sky-200 dark:border-sky-500/20 text-xs">
+                  <span className="text-sky-900 dark:text-sky-200 font-medium">
+                    Margen automático para repuestos nuevos ({resumenEvaluado.nuevosAuto}):
+                  </span>
+                  <div className="flex items-center gap-1">
+                    {[30, 35, 40, 50].map((mg) => (
+                      <button
+                        key={mg}
+                        type="button"
+                        onClick={() => cambiarMargenNuevosGlobal(mg)}
+                        className={`px-2.5 py-1 rounded-lg font-mono text-[11px] font-semibold cursor-pointer ${
+                          margenNuevos === mg
+                            ? 'bg-red-600 text-white'
+                            : 'bg-white dark:bg-white/10 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-white/10'
+                        }`}
+                      >
+                        +{mg}%
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {errorCreacion && (
+                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/25 flex items-start gap-2 text-xs text-rose-700 dark:text-rose-300">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{errorCreacion}</span>
+                </div>
+              )}
 
               {/* Lista de Renglones para Conciliación */}
               <div className="divide-y divide-slate-200 dark:divide-white/[0.08] border border-slate-200 dark:border-white/10 rounded-2xl overflow-hidden">
@@ -1040,11 +1308,13 @@ export default function ImportadorFacturaModal({
                               >
                                 {!row.incluir
                                   ? 'Omitido'
-                                  : st === 'verde'
-                                    ? 'Listo'
-                                    : st === 'ambar'
-                                      ? 'Por vincular'
-                                      : 'Revisar alerta'}
+                                  : st === 'rojo'
+                                    ? 'Revisar alerta'
+                                    : row.modoNuevo && !row.producto
+                                      ? 'Nuevo en catálogo'
+                                      : st === 'verde'
+                                        ? 'Listo'
+                                        : 'Por elegir'}
                               </span>
                               {row.codigo_proveedor && (
                                 <span className="font-mono text-[11px] font-bold text-slate-600 dark:text-slate-300">
@@ -1116,6 +1386,14 @@ export default function ImportadorFacturaModal({
                                     costo_unitario_usd: nextUsd,
                                     costoEditadoManual: true,
                                     mathAcknowledged: true,
+                                    ...(row.modoNuevo && !row.precioEditadoManual
+                                      ? {
+                                          nuevo_precio_usd: calcularPrecioVentaSugerido(
+                                            nextUsd,
+                                            margenNuevos
+                                          ),
+                                        }
+                                      : {}),
                                   });
                                 }}
                                 className="input-field h-9 w-24 px-2 text-right font-mono font-bold text-xs"
@@ -1137,10 +1415,27 @@ export default function ImportadorFacturaModal({
                                 ...extra,
                               })
                             }
+                            onToggleModoNuevo={(activar) =>
+                              actualizarFila(row.rowId, {
+                                modoNuevo: activar,
+                                editandoProducto: !activar,
+                                ...(activar && !row.nuevo_precio_usd
+                                  ? {
+                                      nuevo_precio_usd: calcularPrecioVentaSugerido(
+                                        row.costo_unitario_usd,
+                                        margenNuevos
+                                      ),
+                                    }
+                                  : {}),
+                              })
+                            }
+                            onUpdateNuevoField={(campo, val) =>
+                              actualizarFila(row.rowId, { [campo]: val })
+                            }
                             onCrearExpress={(r) => {
                               onAbrirCrearExpress?.(
                                 {
-                                  codigo_corto: r.codigo_proveedor,
+                                  codigo_corto: r.nuevo_codigo || r.codigo_proveedor,
                                   referencia: r.codigo_proveedor,
                                   descripcion: r.descripcion_proveedor,
                                   costo_usd: r.costo_unitario_usd,
@@ -1149,6 +1444,7 @@ export default function ImportadorFacturaModal({
                                   actualizarFila(r.rowId, {
                                     producto_id: nuevoProd.id,
                                     producto: nuevoProd,
+                                    modoNuevo: false,
                                     editandoProducto: false,
                                     recordarEquivalencia: Boolean(
                                       r.codigo_proveedor &&
@@ -1226,11 +1522,20 @@ export default function ImportadorFacturaModal({
                 onClick={confirmarYCargar}
                 className="min-h-[42px] px-5 btn-gradient-red text-xs font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50"
               >
-                <CheckCircle2 className="w-4 h-4" />
-                <span>
-                  Cargar {resumenEvaluado.incluidas} renglones a recepción (
-                  {formatUSD(resumenEvaluado.sumaCostoUsd)})
-                </span>
+                {creandoNuevos ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Creando repuestos nuevos y cargando...</span>
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>
+                      Cargar {resumenEvaluado.incluidas} renglones a recepción (
+                      {formatUSD(resumenEvaluado.sumaCostoUsd)})
+                    </span>
+                  </>
+                )}
               </button>
             </>
           )}
