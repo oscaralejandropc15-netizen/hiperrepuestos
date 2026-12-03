@@ -42,7 +42,7 @@ async function compressImageFile(file) {
         if (
           file.size <= SMALL_LOSSLESS_BYTES &&
           Math.max(bitmap.width, bitmap.height) <= MAX_IMAGE_DIM &&
-          /^(image\/png|image\/jpeg|image\/webp)$/i.test(file.type || '')
+          String(file.type || '').toLowerCase() === 'image/png'
         ) {
           return await readFileAsDataUrl(file);
         }
@@ -265,7 +265,7 @@ export async function prepararYAnalizarDocumentos(files = [], { onProgress } = {
     }
   }
 
-  onProgress?.('Extrayendo renglones y verificando datos de la factura...');
+  onProgress?.('Enviando al lector de facturas (máx. 45s)...');
 
   const {
     data: { session },
@@ -276,23 +276,43 @@ export async function prepararYAnalizarDocumentos(files = [], { onProgress } = {
     throw new Error('Tu sesión expiró. Vuelve a iniciar sesión para importar facturas.');
   }
 
-  const resp = await fetch('/api/parse-invoice', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({
-      images: images.slice(0, MAX_PAGES_TOTAL),
-      text: textSections.join('\n\n'),
-      fileNames,
-    }),
-  });
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 45000);
+  let resp;
+  try {
+    resp = await fetch('/api/parse-invoice', {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        images: images.slice(0, MAX_PAGES_TOTAL),
+        text: textSections.join('\n\n'),
+        fileNames,
+      }),
+    });
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new Error(
+        'La lectura tardó demasiado (>45s). Vuelve a intentar o sube la foto más nítida/recortada.'
+      );
+    }
+    throw new Error('Error de red comunicando con el lector. Revisa tu conexión e intenta de nuevo.');
+  } finally {
+    clearTimeout(timeoutId);
+  }
 
   const contentType = resp.headers.get('content-type') || '';
   if (!contentType.includes('application/json')) {
+    if (resp.status === 504) {
+      throw new Error(
+        'El servidor tardó demasiado procesando la foto (504). Toma la foto más derecha o súbela en menor tamaño.'
+      );
+    }
     throw new Error(
-      'El servicio de lectura (/api/parse-invoice) no está activo en este entorno local. Pruébalo en Vercel o con "vercel dev".'
+      'El servicio de lectura (/api/parse-invoice) no devolvió una respuesta válida. Reintenta en unos segundos.'
     );
   }
 

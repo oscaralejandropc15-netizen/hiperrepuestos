@@ -10,6 +10,9 @@ const DEFAULT_GEMINI_MODELS = [
   'gemini-2.5-flash',
 ];
 
+const GEMINI_TIMEOUT_MS = 22000;
+let cachedWorkingModel = null;
+
 const RESPONSE_SCHEMA = {
   type: 'OBJECT',
   properties: {
@@ -109,32 +112,68 @@ function normalizeImageParts(images = []) {
   return parts;
 }
 
-async function requestGeminiModel(apiKey, model, parts) {
+function buildGenerationConfig(modelName, useThinkingConfig = true) {
+  const genConfig = {
+    temperature: 0.1,
+    responseMimeType: 'application/json',
+    responseSchema: RESPONSE_SCHEMA,
+  };
+  if (useThinkingConfig) {
+    const low = String(modelName || '').toLowerCase();
+    if (/gemini-(3|4)/.test(low)) {
+      genConfig.thinkingConfig = { thinkingLevel: 'LOW' };
+    } else if (/gemini-2\.5/.test(low)) {
+      genConfig.thinkingConfig = { thinkingBudget: 0 };
+    }
+  }
+  return genConfig;
+}
+
+async function fetchWithTimeout(url, options, timeoutMs = GEMINI_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function requestGeminiModel(apiKey, model, parts, useThinkingConfig = true) {
   const cleanModel = String(model || '').replace(/^models\//, '').trim();
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanModel)}:generateContent`;
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey,
-    },
-    body: JSON.stringify({
-      systemInstruction: {
-        parts: [{ text: SYSTEM_PROMPT }],
+
+  let response;
+  try {
+    response = await fetchWithTimeout(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
       },
-      contents: [
-        {
-          role: 'user',
-          parts,
+      body: JSON.stringify({
+        systemInstruction: {
+          parts: [{ text: SYSTEM_PROMPT }],
         },
-      ],
-      generationConfig: {
-        temperature: 0.1,
-        responseMimeType: 'application/json',
-        responseSchema: RESPONSE_SCHEMA,
-      },
-    }),
-  });
+        contents: [
+          {
+            role: 'user',
+            parts,
+          },
+        ],
+        generationConfig: buildGenerationConfig(cleanModel, useThinkingConfig),
+      }),
+    });
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      return {
+        ok: false,
+        status: 504,
+        detail: `Tiempo de espera agotado en modelo ${cleanModel}`,
+      };
+    }
+    return { ok: false, status: 502, detail: err?.message || 'Error de red' };
+  }
 
   if (response.ok) {
     const data = await response.json();
@@ -157,15 +196,25 @@ async function requestGeminiModel(apiKey, model, parts) {
   } catch {
     detail = '';
   }
+
+  // Si el modelo no acepta thinkingConfig, reintentar ese mismo modelo sin ese parámetro
+  if (response.status === 400 && useThinkingConfig && /thinking/i.test(detail)) {
+    return requestGeminiModel(apiKey, cleanModel, parts, false);
+  }
+
   return { ok: false, status: response.status, detail };
 }
 
 async function discoverAvailableGeminiModels(apiKey) {
   try {
-    const resp = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
-      method: 'GET',
-      headers: { 'x-goog-api-key': apiKey },
-    });
+    const resp = await fetchWithTimeout(
+      'https://generativelanguage.googleapis.com/v1beta/models',
+      {
+        method: 'GET',
+        headers: { 'x-goog-api-key': apiKey },
+      },
+      6000
+    );
     if (!resp.ok) return [];
     const data = await resp.json();
     const models = Array.isArray(data?.models) ? data.models : [];
@@ -220,28 +269,38 @@ async function callGeminiWithFallback(apiKey, parts) {
     if (!m || tried.has(m)) return null;
     tried.add(m);
     const res = await requestGeminiModel(apiKey, m, parts);
-    if (res.ok) return res;
+    if (res.ok) {
+      cachedWorkingModel = m;
+      return res;
+    }
     lastError = res;
     return null;
   };
 
-  for (const model of DEFAULT_GEMINI_MODELS) {
-    const hit = await tryCandidate(model);
-    if (hit) return hit;
-    if (lastError && lastError.status !== 404 && lastError.status !== 429 && lastError.status !== 503) {
-      break;
+  // 1. Reusar directamente el modelo que ya funcionó en instancias calientes
+  if (cachedWorkingModel) {
+    const cachedHit = await tryCandidate(cachedWorkingModel);
+    if (cachedHit) return cachedHit;
+    if (lastError?.status === 404) {
+      cachedWorkingModel = null;
     }
   }
 
-  // Si los alias conocidos devolvieron 404/429, consultar dinámicamente los modelos activos de la API Key
-  if (!lastError || lastError.status === 404 || lastError.status === 429 || lastError.status === 503) {
-    const discovered = await discoverAvailableGeminiModels(apiKey);
-    for (const model of discovered) {
-      const hit = await tryCandidate(model);
-      if (hit) return hit;
-      if (lastError && lastError.status !== 404 && lastError.status !== 429 && lastError.status !== 503) {
-        break;
-      }
+  // 2. Descubrir modelos reales activos para evitar perder segundos en alias 404
+  const discovered = await discoverAvailableGeminiModels(apiKey);
+  const queue = [...discovered, ...DEFAULT_GEMINI_MODELS];
+
+  for (const model of queue) {
+    const hit = await tryCandidate(model);
+    if (hit) return hit;
+    if (
+      lastError &&
+      lastError.status !== 404 &&
+      lastError.status !== 429 &&
+      lastError.status !== 503 &&
+      lastError.status !== 504
+    ) {
+      break;
     }
   }
 
@@ -252,6 +311,14 @@ async function callGeminiWithFallback(apiKey, parts) {
         'Se alcanzó temporalmente el límite gratuito por minuto/día de Gemini. Espera unos segundos o carga manualmente.'
       ),
       { status: 429 }
+    );
+  }
+  if (status === 504) {
+    throw Object.assign(
+      new Error(
+        'El lector de Gemini tardó demasiado con esta foto. Toma la foto más derecha o con mejor luz e inténtalo de nuevo.'
+      ),
+      { status: 504 }
     );
   }
   if (status === 400 || status === 403) {
