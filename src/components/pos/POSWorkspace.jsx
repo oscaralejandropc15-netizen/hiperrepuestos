@@ -6,6 +6,7 @@ import {
   buscarClientesCached,
   PRODUCTOS_LIST_COLUMNS,
 } from '../../lib/queryCache';
+import { subscribeDataUpdated } from '../../lib/versionSync';
 import {
   Search,
   Plus,
@@ -122,6 +123,9 @@ export default function POSWorkspace({
 
   useEffect(() => {
     cargarCatalogoPOS(false);
+    return subscribeDataUpdated('catalogo', () => {
+      cargarCatalogoPOS(false);
+    });
   }, []);
 
   const listaLineas = useMemo(() => {

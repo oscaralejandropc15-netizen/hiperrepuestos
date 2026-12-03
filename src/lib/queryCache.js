@@ -1,4 +1,5 @@
 import { supabase } from './supabaseClient';
+import { emitDataUpdated } from './versionSync';
 
 /**
  * Caché en memoria + deduplicación de peticiones concurrentes para minimizar
@@ -281,6 +282,37 @@ export async function getCatalogoCached({ force = false } = {}) {
 
 export function invalidateCatalogoCache() {
   invalidateCache(CATALOGO_CACHE_KEY);
+}
+
+let lastCatalogoSigCheck = 0;
+
+/**
+ * Comprueba con ~120 bytes (count + max updated_at) si otro dispositivo modificó el catálogo.
+ * Si no hubo cambios no descarga nada; si cambió, refresca y avisa a todas las vistas activas.
+ */
+export async function syncCatalogoIfRemoteChanged({ minIntervalMs = 20000 } = {}) {
+  const now = Date.now();
+  if (now - lastCatalogoSigCheck < minIntervalMs) return { changed: false };
+  lastCatalogoSigCheck = now;
+
+  try {
+    const cachedLocal = cacheStore.get(CATALOGO_CACHE_KEY) || readLocalCatalogoEntry();
+    const remoteSig = await fetchRemoteCatalogoSignature();
+    if (!remoteSig) return { changed: false };
+
+    if (!cachedLocal || !cachedLocal.signature || cachedLocal.signature !== remoteSig) {
+      await getCatalogoCached({ force: true });
+      emitDataUpdated('catalogo');
+      return { changed: true };
+    }
+
+    const refreshed = { ...cachedLocal, timestamp: Date.now() };
+    cacheStore.set(CATALOGO_CACHE_KEY, refreshed);
+    writeLocalCatalogoEntry(refreshed);
+    return { changed: false };
+  } catch {
+    return { changed: false };
+  }
 }
 
 /**
@@ -694,5 +726,79 @@ export async function checkRecepcionDuplicada({
   } catch (err) {
     if (isMissingTableError(err)) return { duplicado: null, motivo: null, tableMissing: true };
     throw err;
+  }
+}
+
+let lastRecepcionesSigCheck = 0;
+let lastRecepcionesSig = '';
+
+/**
+ * Comprueba con ~100 bytes si otro dispositivo registró o anuló recepciones de mercancía.
+ */
+export async function syncRecepcionesIfRemoteChanged({ minIntervalMs = 20000 } = {}) {
+  const now = Date.now();
+  if (now - lastRecepcionesSigCheck < minIntervalMs) return { changed: false };
+  lastRecepcionesSigCheck = now;
+
+  try {
+    const { count, data, error } = await supabase
+      .from('recepciones_mercancia')
+      .select('updated_at', { count: 'exact' })
+      .order('updated_at', { ascending: false, nullsFirst: false })
+      .limit(1);
+
+    if (error) return { changed: false };
+    const remoteSig = `${count ?? 0}|${data?.[0]?.updated_at || ''}`;
+    if (!lastRecepcionesSig) {
+      lastRecepcionesSig = remoteSig;
+      return { changed: false };
+    }
+    if (remoteSig !== lastRecepcionesSig) {
+      lastRecepcionesSig = remoteSig;
+      invalidateRecepcionesCache();
+      await getRecepcionesCached({ force: true });
+      emitDataUpdated('recepciones');
+      return { changed: true };
+    }
+    return { changed: false };
+  } catch {
+    return { changed: false };
+  }
+}
+
+let lastHistorialSigCheck = 0;
+let lastHistorialSig = '';
+
+/**
+ * Comprueba con ~100 bytes si otro dispositivo emitió o anuló comprobantes en guias_despacho.
+ */
+export async function syncHistorialIfRemoteChanged({ minIntervalMs = 25000 } = {}) {
+  const now = Date.now();
+  if (now - lastHistorialSigCheck < minIntervalMs) return { changed: false };
+  lastHistorialSigCheck = now;
+
+  try {
+    const { count, data, error } = await supabase
+      .from('guias_despacho')
+      .select('created_at', { count: 'exact' })
+      .order('created_at', { ascending: false, nullsFirst: false })
+      .limit(1);
+
+    if (error) return { changed: false };
+    const remoteSig = `${count ?? 0}|${data?.[0]?.created_at || ''}`;
+    if (!lastHistorialSig) {
+      lastHistorialSig = remoteSig;
+      return { changed: false };
+    }
+    if (remoteSig !== lastHistorialSig) {
+      lastHistorialSig = remoteSig;
+      invalidateHistorialCache();
+      invalidateCorrelativoCache();
+      emitDataUpdated('historial');
+      return { changed: true };
+    }
+    return { changed: false };
+  } catch {
+    return { changed: false };
   }
 }

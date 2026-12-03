@@ -35,6 +35,7 @@ import {
   checkRecepcionDuplicada,
   isMissingTableError,
 } from '../lib/queryCache';
+import { emitDataUpdated, subscribeDataUpdated } from '../lib/versionSync';
 import { formatUSD, formatVES, formatDate, parseVenezuelanNumber } from '../lib/formatters';
 import { getBackdropProps } from '../lib/modalBackdrop';
 import { useFloatingDropdown } from '../lib/floatingDropdown';
@@ -97,6 +98,9 @@ export default function ModuloIngresoMercancia({
     if (!productosProp || productosProp.length === 0) {
       recargarCatalogoLocal(false);
     }
+    return subscribeDataUpdated('catalogo', () => {
+      recargarCatalogoLocal(false);
+    });
   }, [productosProp, recargarCatalogoLocal]);
 
   const productos = useMemo(
@@ -340,6 +344,9 @@ export default function ModuloIngresoMercancia({
 
   useEffect(() => {
     recargarRecepcionesRemotas(false);
+    return subscribeDataUpdated('recepciones', () => {
+      recargarRecepcionesRemotas(false);
+    });
   }, [recargarRecepcionesRemotas]);
 
   useEffect(() => {
@@ -736,6 +743,7 @@ export default function ModuloIngresoMercancia({
     if (payload.nuevosCreadosCount > 0) {
       invalidateCatalogoCache();
       await recargarCatalogoLocal(true);
+      emitDataUpdated('catalogo');
       if (typeof cargarInventario === 'function') {
         cargarInventario();
       }
@@ -982,6 +990,8 @@ export default function ModuloIngresoMercancia({
 
       invalidateCatalogoCache();
       await recargarCatalogoLocal(true);
+      emitDataUpdated('catalogo');
+      emitDataUpdated('recepciones');
       if (typeof cargarInventario === 'function') {
         await cargarInventario();
       }
@@ -1021,7 +1031,10 @@ export default function ModuloIngresoMercancia({
   }, [recepcionesActivasCombinadas, proveedoresCustom]);
 
   return (
-    <div className="space-y-5 animate-fade-in">
+    <div
+      data-unsaved-work={renglones.length > 0 || modalImportadorAbierto ? 'true' : 'false'}
+      className="space-y-5 animate-fade-in"
+    >
       <ToastNotification notification={toast} onClose={() => setToast(null)} />
 
       {/* Cabecera */}

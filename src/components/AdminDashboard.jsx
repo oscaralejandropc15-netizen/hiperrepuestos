@@ -6,6 +6,7 @@ import {
   getCuentasCobrarCached,
   invalidateCuentasCobrarCache,
 } from '../lib/queryCache';
+import { emitDataUpdated, subscribeDataUpdated } from '../lib/versionSync';
 import {
   Package,
   CreditCard,
@@ -836,6 +837,7 @@ export default function AdminDashboard({ tasaBCV, onVolverAlMostrador }) {
         String(a.descripcion || '').localeCompare(String(b.descripcion || ''))
       );
       setProductos(ordenados);
+      if (force) emitDataUpdated('catalogo');
     } catch (err) {
       console.error('Error cargando inventario:', err);
     } finally {
@@ -845,6 +847,9 @@ export default function AdminDashboard({ tasaBCV, onVolverAlMostrador }) {
 
   useEffect(() => {
     cargarInventario(false);
+    return subscribeDataUpdated('catalogo', () => {
+      cargarInventario(false);
+    });
   }, []);
 
   useEffect(() => {

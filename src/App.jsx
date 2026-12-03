@@ -5,14 +5,19 @@ import { fetchTasaBCV } from './lib/bcvService';
 import {
   getCorrelativoCached,
   invalidateCache,
+  invalidateCatalogoCache,
   invalidateCorrelativoCache,
   invalidateHistorialCache,
   invalidateCuentasCobrarCache,
   invalidateClientesCache,
+  syncCatalogoIfRemoteChanged,
+  syncRecepcionesIfRemoteChanged,
+  syncHistorialIfRemoteChanged,
 } from './lib/queryCache';
+import { checkAppVersionUpdate, emitDataUpdated } from './lib/versionSync';
 import AppLayout from './components/layout/AppLayout';
 import ToastNotification from './components/ui/ToastNotification';
-import { Printer, Download, ArrowLeft } from 'lucide-react';
+import { Printer, Download, ArrowLeft, RefreshCw } from 'lucide-react';
 
 const AuthGate = lazy(() => import('./components/AuthGate'));
 const POSWorkspace = lazy(() => import('./components/pos/POSWorkspace'));
@@ -74,8 +79,10 @@ export default function App() {
   const [error, setError] = useState(null);
   const [successNotif, setSuccessNotif] = useState(null);
   const [vistaImpresion, setVistaImpresion] = useState(null);
+  const [actualizacionDisponible, setActualizacionDisponible] = useState(false);
 
   const lastBcvFetchRef = useRef(0);
+  const recargandoPorVersionRef = useRef(false);
 
   const obtenerSiguienteNumeroGuia = async (force = false) => {
     try {
@@ -151,6 +158,80 @@ export default function App() {
 
     return () => subscription.unsubscribe();
   }, []);
+
+  const tieneTrabajoActivoSinGuardar = () => {
+    if (items.length > 0 || vistaImpresion || loading) return true;
+    if (typeof document !== 'undefined' && document.querySelector('[data-unsaved-work="true"]')) {
+      return true;
+    }
+    return false;
+  };
+
+  const aplicarRecargaSegura = () => {
+    if (recargandoPorVersionRef.current) return;
+    recargandoPorVersionRef.current = true;
+    setSuccessNotif('Nueva versión disponible. Actualizando sistema...');
+    setTimeout(() => {
+      window.location.reload();
+    }, 1000);
+  };
+
+  // Auto-actualización de la app (Vercel CDN) y sincronización de datos entre dispositivos activos
+  useEffect(() => {
+    if (!session) return undefined;
+
+    const verificarTodo = async (minInterval = 20000) => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+
+      const ver = await checkAppVersionUpdate({ minIntervalMs: minInterval });
+      if (ver?.hasUpdate) {
+        if (!tieneTrabajoActivoSinGuardar()) {
+          aplicarRecargaSegura();
+          return;
+        }
+        setActualizacionDisponible(true);
+      }
+
+      await syncCatalogoIfRemoteChanged({ minIntervalMs: minInterval });
+      if (vista === 'compras') {
+        await syncRecepcionesIfRemoteChanged({ minIntervalMs: minInterval });
+      } else if (vista === 'historial') {
+        await syncHistorialIfRemoteChanged({ minIntervalMs: minInterval });
+      }
+    };
+
+    verificarTodo(15000);
+
+    const onVisibilityOrFocus = () => {
+      if (!document.hidden) verificarTodo(15000);
+    };
+    const onPreloadError = () => {
+      window.location.reload();
+    };
+
+    window.addEventListener('focus', onVisibilityOrFocus);
+    document.addEventListener('visibilitychange', onVisibilityOrFocus);
+    window.addEventListener('vite:preloadError', onPreloadError);
+
+    const interval = setInterval(() => {
+      verificarTodo(65000);
+    }, 75000);
+
+    return () => {
+      window.removeEventListener('focus', onVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', onVisibilityOrFocus);
+      window.removeEventListener('vite:preloadError', onPreloadError);
+      clearInterval(interval);
+    };
+  }, [session, vista]);
+
+  // Si llegó una actualización mientras estaban cobrando/cargando, aplicar apenas queden libres
+  useEffect(() => {
+    if (!actualizacionDisponible) return;
+    if (!tieneTrabajoActivoSinGuardar()) {
+      aplicarRecargaSegura();
+    }
+  }, [actualizacionDisponible, items.length, vistaImpresion, loading, vista]);
 
   const totals = calculateTotals(items, tasaBCV, monedaIngreso, formaPago, tipoDocumento);
 
@@ -455,10 +536,13 @@ export default function App() {
       setSuccessNotif(`Venta ${guiaData.codigo_guia} guardada exitosamente.`);
       setTimeout(() => setSuccessNotif(null), 4000);
       setNumeroFacturaManual('');
+      invalidateCatalogoCache();
       invalidateCorrelativoCache();
       invalidateHistorialCache();
       invalidateClientesCache();
       if (esCredito) invalidateCuentasCobrarCache();
+      emitDataUpdated('catalogo');
+      emitDataUpdated('historial');
       consultarProximoCorrelativo(true);
 
       return guiaCompleta;
@@ -585,6 +669,12 @@ export default function App() {
       setVista={(nextVista) => {
         setVistaImpresion(null);
         setVista(nextVista);
+        syncCatalogoIfRemoteChanged({ minIntervalMs: 12000 });
+        if (nextVista === 'compras') {
+          syncRecepcionesIfRemoteChanged({ minIntervalMs: 12000 });
+        } else if (nextVista === 'historial') {
+          syncHistorialIfRemoteChanged({ minIntervalMs: 12000 });
+        }
       }}
       tasaBCV={tasaBCV}
       setTasaBCV={setTasaBCV}
@@ -602,6 +692,25 @@ export default function App() {
       parseVenezuelanNumber={parseVenezuelanNumber}
     >
       <ToastNotification notification={successNotif} onClose={() => setSuccessNotif(null)} />
+
+      {actualizacionDisponible && (
+        <div className="mb-4 p-3 rounded-2xl bg-sky-50 dark:bg-sky-500/15 border border-sky-200 dark:border-sky-500/30 flex items-center justify-between gap-3 text-xs animate-fade-in no-print">
+          <div className="flex items-center gap-2 text-sky-900 dark:text-sky-100 font-medium">
+            <RefreshCw className="w-4 h-4 text-sky-600 dark:text-sky-400 animate-spin shrink-0" />
+            <span>
+              Hay una nueva versión del sistema lista. Se actualizará automáticamente al finalizar
+              tu operación actual.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-semibold shrink-0 cursor-pointer"
+          >
+            Actualizar ahora
+          </button>
+        </div>
+      )}
 
       {vistaImpresion ? (
         <div className="space-y-4 sm:space-y-5 animate-fade-in">

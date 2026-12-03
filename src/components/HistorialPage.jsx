@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { supabase } from '../lib/supabaseClient';
 import {
@@ -8,6 +8,7 @@ import {
   invalidateVentasAnuladasCache,
   invalidateCatalogoCache,
 } from '../lib/queryCache';
+import { subscribeDataUpdated } from '../lib/versionSync';
 import {
   getDeletedGuias,
   recordDeletedGuia,
@@ -56,6 +57,8 @@ export default function HistorialPage({ onVolverAlFacturador, onVerGuia, onGuiaE
   const [confirmBorrarPapelera, setConfirmBorrarPapelera] = useState(null);
   const [restaurandoId, setRestaurandoId] = useState(null);
   const [limiteCarga, setLimiteCarga] = useState(50);
+  const limiteCargaRef = useRef(limiteCarga);
+  limiteCargaRef.current = limiteCarga;
 
   const cargarGuias = async (force = false, nextLimit = limiteCarga) => {
     setLoading(true);
@@ -85,6 +88,9 @@ export default function HistorialPage({ onVolverAlFacturador, onVerGuia, onGuiaE
 
   useEffect(() => {
     cargarGuias(false, 50);
+    return subscribeDataUpdated('historial', () => {
+      cargarGuias(false, limiteCargaRef.current);
+    });
   }, []);
 
   useEffect(() => {
