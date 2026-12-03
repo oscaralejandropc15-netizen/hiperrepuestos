@@ -384,6 +384,18 @@ export default function ImportadorFacturaModal({
     }
   }, [open]);
 
+  const provLimpio = (proveedor || '').trim();
+  const proveedorExiste = useMemo(
+    () =>
+      Boolean(
+        provLimpio &&
+          proveedoresSugeridos.some(
+            (p) => normalizeProveedor(p) === normalizeProveedor(provLimpio)
+          )
+      ),
+    [provLimpio, proveedoresSugeridos]
+  );
+
   const firmaHashActual = useMemo(
     () =>
       computeInvoiceHash({
@@ -1093,9 +1105,24 @@ export default function ImportadorFacturaModal({
               {/* Cabecera Editable + Modo de Moneda/IVA */}
               <div className="surface-muted p-3.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3">
                 <div className="lg:col-span-4 space-y-1">
-                  <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                    Proveedor (Emisor)
-                  </label>
+                  <div className="flex items-center justify-between gap-1.5">
+                    <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                      Proveedor (Emisor)
+                    </label>
+                    {!provLimpio ? (
+                      <span className="text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                        Sin detectar
+                      </span>
+                    ) : proveedorExiste ? (
+                      <span className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-400">
+                        Registrado
+                      </span>
+                    ) : (
+                      <span className="text-[10px] font-semibold text-sky-700 dark:text-sky-300">
+                        Nuevo · se guardará
+                      </span>
+                    )}
+                  </div>
                   <input
                     type="text"
                     autoComplete="off"
@@ -1103,7 +1130,11 @@ export default function ImportadorFacturaModal({
                     value={proveedor}
                     onChange={(e) => setProveedor(e.target.value)}
                     placeholder="Ej. ATRICA, ATS..."
-                    className="input-field h-9 px-3 text-xs font-semibold uppercase"
+                    className={`input-field h-9 px-3 text-xs font-semibold uppercase ${
+                      !provLimpio
+                        ? 'border-amber-400 dark:border-amber-500/60 ring-1 ring-amber-400/20'
+                        : ''
+                    }`}
                   />
                   <datalist id="proveedores-import-datalist">
                     {proveedoresSugeridos.map((p) => (

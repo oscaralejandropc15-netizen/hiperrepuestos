@@ -57,6 +57,7 @@ import ToastNotification from './ui/ToastNotification';
 import PaginationBar from './ui/PaginationBar';
 
 const PROVEEDORES_SUGERIDOS = [
+  'ATRICA',
   'ATS Distribuidora',
   'Repuestos Bosch de Venezuela',
   'Cardone Automotive',
@@ -134,6 +135,36 @@ export default function ModuloIngresoMercancia({
 
   const [eliminadosRecepciones, setEliminadosRecepciones] = useState(() => getDeletedRecepciones());
   const [eliminadosProductos, setEliminadosProductos] = useState(() => getDeletedProductos());
+  const [proveedoresCustom, setProveedoresCustom] = useState(() => {
+    try {
+      const saved = localStorage.getItem('familycar_proveedores_custom');
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const registrarProveedorSiNuevo = useCallback((nombre) => {
+    const limpio = (nombre || '').trim();
+    if (!limpio || limpio.toUpperCase() === 'PROVEEDOR GENERAL') return false;
+    const norm = normalizeProveedor(limpio);
+    const yaBase = PROVEEDORES_SUGERIDOS.some((p) => normalizeProveedor(p) === norm);
+    if (yaBase) return false;
+
+    let agregado = false;
+    setProveedoresCustom((prev) => {
+      if (prev.some((p) => normalizeProveedor(p) === norm)) return prev;
+      agregado = true;
+      const next = [limpio.toUpperCase(), ...prev].slice(0, 100);
+      try {
+        localStorage.setItem('familycar_proveedores_custom', JSON.stringify(next));
+      } catch {
+        // Ignorar cuota localStorage
+      }
+      return next;
+    });
+    return agregado;
+  }, []);
 
   const [modalCrearExpress, setModalCrearExpress] = useState(null);
   const [guardandoNuevoProd, setGuardandoNuevoProd] = useState(false);
@@ -677,7 +708,12 @@ export default function ModuloIngresoMercancia({
     const filas = payload?.filas || [];
     if (filas.length === 0) return;
 
-    setProveedor(payload.proveedor || '');
+    const provIngresado = (payload.proveedor || '').trim();
+    if (provIngresado) {
+      registrarProveedorSiNuevo(provIngresado);
+    }
+
+    setProveedor(provIngresado);
     setNumeroDocumento(payload.numero_documento || '');
     if (payload.fecha_documento) {
       setFechaRecepcion(payload.fecha_documento);
@@ -934,6 +970,7 @@ export default function ModuloIngresoMercancia({
       } else {
         await recargarRecepcionesRemotas(true);
       }
+      registrarProveedorSiNuevo(nombreProveedor);
 
       setNotificacionExito({
         proveedor: nombreProveedor,
@@ -978,9 +1015,10 @@ export default function ModuloIngresoMercancia({
       }
     };
     recepcionesActivasCombinadas.forEach((r) => agregar(r.proveedor));
+    proveedoresCustom.forEach(agregar);
     PROVEEDORES_SUGERIDOS.forEach(agregar);
     return resultado;
-  }, [recepcionesActivasCombinadas]);
+  }, [recepcionesActivasCombinadas, proveedoresCustom]);
 
   return (
     <div className="space-y-5 animate-fade-in">
