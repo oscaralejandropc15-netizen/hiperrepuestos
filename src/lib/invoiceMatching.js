@@ -23,34 +23,99 @@ export function normalizeCompactCode(codigo = '') {
   return normalizeCodigo(codigo).replace(/[^A-Z0-9]/g, '');
 }
 
+const STOP_WORDS = new Set([
+  'DE', 'DEL', 'LA', 'EL', 'LOS', 'LAS', 'PARA', 'CON', 'SIN', 'POR', 'EN', 'Y', 'O',
+  'UND', 'PZ', 'PZA', 'AUT', 'SINC', 'C/U', 'CU', 'UNIDAD', 'MARCA', 'TODOS', 'DEL.', 'TRAS.',
+]);
+
+// Palabras de tipo de repuesto o posición que NO identifican el vehículo por sí solas
+const GENERIC_PART_WORDS = new Set([
+  'AMORT', 'AMORTIGUADOR', 'AMORTIGUADORES', 'LAPIZ', 'BARRA', 'ESTAB', 'ESTABILIZADOR',
+  'ESTABILIZADORA', 'ESPI', 'ESPIRAL', 'ESPIRALES', 'ROTULA', 'TERMINAL', 'MESETA',
+  'BUJIA', 'BUJIAS', 'FILTRO', 'BOMBA', 'BASE', 'CUBO', 'MOZO', 'PUNTA', 'TRIPOIDE',
+  'PASTILLA', 'PASTILLAS', 'DISCO', 'RODAMIENTO', 'ROLINERA', 'KIT', 'JUEGO', 'EMPACADURA',
+  'DEL', 'DELANTERO', 'DELANTEROS', 'DELANTERA', 'DELANTERAS', 'TRAS', 'TRASERO',
+  'TRASEROS', 'TRASERA', 'TRASERAS', 'IZQ', 'IZQUIERDO', 'IZQUIERDA', 'DER', 'DERECHO',
+  'DERECHA', 'EXTERNO', 'EXTERNA', 'INTERNO', 'INTERNA', 'EXT', 'LH', 'RH', 'PAR',
+  'UNIVERSAL', '4X4', '4X2', 'GLX', 'CVT', 'STD', 'GRAND', 'GRAN', 'NEW', 'SUPER',
+  'SPORT', 'MAX', 'PLUS', 'DIESEL', '1.3', '1.5', '1.6', '1.8', '2.0', '2.4',
+  // Marcas comerciales frecuentes que no distinguen aplicación si chocan los carros
+  'ATS', 'VOLKER', 'TRENDER', 'TREND', 'MOOG', 'KAIZEN', 'HYTEC', 'RGA', 'ANCOV',
+]);
+
+const PART_SYNONYM_GROUPS = [
+  ['AMORT', 'AMORTIGUADOR', 'AMORTIGUADORES'],
+  ['LAPIZ', 'ESTAB', 'ESTABILIZADOR', 'ESTABILIZADORA', 'BIELLETA'],
+  ['ESPI', 'ESPIRAL', 'ESPIRALES', 'RESORTE'],
+  ['ROTULA', 'ROTULAS'],
+  ['TERMINAL', 'TERMINALES'],
+  ['PASTILLA', 'PASTILLAS', 'FRENO'],
+  ['RODAMIENTO', 'ROLINERA', 'CUBO', 'MOZO'],
+  ['BASE', 'SOPORTE'],
+];
+
+function getPartGroup(tok) {
+  for (let i = 0; i < PART_SYNONYM_GROUPS.length; i++) {
+    if (PART_SYNONYM_GROUPS[i].includes(tok)) return i;
+  }
+  return -1;
+}
+
 function tokenizeText(text = '') {
-  const stopWords = new Set([
-    'DE',
-    'DEL',
-    'LA',
-    'EL',
-    'LOS',
-    'LAS',
-    'PARA',
-    'CON',
-    'SIN',
-    'POR',
-    'EN',
-    'Y',
-    'O',
-    'UND',
-    'PZ',
-    'PZA',
-    'AUT',
-    'SINC',
-  ]);
   return String(text || '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toUpperCase()
     .split(/[^A-Z0-9.]+/)
-    .map((t) => t.trim())
-    .filter((t) => t.length >= 2 && !stopWords.has(t));
+    .map((t) => t.replace(/^\.+|\.+$/g, '').trim())
+    .filter((t) => t.length >= 2 && !STOP_WORDS.has(t));
+}
+
+function splitTokens(text = '') {
+  const all = tokenizeText(text);
+  const partTokens = [];
+  const vehicleTokens = [];
+  const partGroups = new Set();
+
+  for (const tok of all) {
+    const grp = getPartGroup(tok);
+    if (grp >= 0) partGroups.add(grp);
+
+    if (GENERIC_PART_WORDS.has(tok) || /^\d{2}-\d{2}$/.test(tok) || /^\d\.\d$/.test(tok)) {
+      partTokens.push(tok);
+    } else if (!/^\d{1,2}$/.test(tok)) {
+      vehicleTokens.push(tok);
+    }
+  }
+
+  return { all, partTokens, vehicleTokens, partGroups };
+}
+
+/**
+ * Chips cortos sugeridos para ayudar al empleado a buscar manual con 1 toque.
+ */
+export function extractSearchHints(descripcion = '', codigoProveedor = '') {
+  const { vehicleTokens, partTokens } = splitTokens(descripcion);
+  const hints = [];
+  const seen = new Set();
+  const pushHint = (t) => {
+    if (!t || t.length < 3 || seen.has(t)) return;
+    seen.add(t);
+    hints.push(t);
+  };
+
+  vehicleTokens.filter((t) => !/^\d+$/.test(t)).forEach(pushHint);
+  partTokens
+    .filter((t) => !['DEL', 'TRAS', 'IZQ', 'DER', 'EXT', 'PAR', '1.3', '1.5', '1.6', '1.8', '2.0'].includes(t))
+    .slice(0, 2)
+    .forEach(pushHint);
+
+  const rawCode = normalizeCodigo(codigoProveedor);
+  if (rawCode.includes('-')) {
+    const tail = rawCode.split('-').slice(1).join('-');
+    if (tail.length >= 4) pushHint(tail);
+  }
+  return hints.slice(0, 5);
 }
 
 function hashFNV1a(str) {
@@ -63,9 +128,7 @@ function hashFNV1a(str) {
     h2 ^= ch + (i << 1);
     h2 = Math.imul(h2, 0x85ebca6b);
   }
-  return (
-    (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0')
-  );
+  return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
 }
 
 /**
@@ -92,7 +155,10 @@ export function computeInvoiceHash({ proveedor = '', fecha = '', totalUsd = 0, i
 /**
  * Convierte un monto leído desde la factura a USD neto según el modo elegido por el empleado.
  */
-export function convertirMontoAUsdNeto(monto, { monedaFactura = 'USD', incluyeIva = false, tasaBcv = 1 } = {}) {
+export function convertirMontoAUsdNeto(
+  monto,
+  { monedaFactura = 'USD', incluyeIva = false, tasaBcv = 1 } = {}
+) {
   const val = parseFloat(monto) || 0;
   if (val <= 0) return 0;
   const tasa = parseFloat(tasaBcv) > 0 ? parseFloat(tasaBcv) : 1;
@@ -104,11 +170,7 @@ export function convertirMontoAUsdNeto(monto, { monedaFactura = 'USD', incluyeIv
 }
 
 /**
- * Busca el mejor candidato (y alternativas) dentro del catálogo cacheado local.
- * Prioridad:
- * 1) Equivalencia aprendida (equivalencias_proveedor)
- * 2) Coincidencia exacta por codigo_corto o referencia
- * 3) Coincidencia parcial de código (prefijo/sufijo) o palabras clave de descripción/vehículo
+ * Busca el mejor candidato en catálogo evitando falsos positivos entre vehículos o repuestos distintos.
  */
 export function matchProductCandidates(
   item,
@@ -117,7 +179,7 @@ export function matchProductCandidates(
 ) {
   const rawCodigo = normalizeCodigo(item?.codigo_proveedor || '');
   const compactCodigo = normalizeCompactCode(rawCodigo);
-  const descTokens = tokenizeText(item?.descripcion || '');
+  const itemSplit = splitTokens(item?.descripcion || '');
 
   // 1. Equivalencia recordada del proveedor
   if (rawCodigo && equivalenciasMap instanceof Map) {
@@ -156,49 +218,63 @@ export function matchProductCandidates(
     }
   }
 
-  // 3. Puntuación por código parcial (ej. ATS-22176 vs 22176) + descripción
+  // 3. Puntuación estricta: código parcial válido (sin choque de vehículos) o vehículo + tipo de pieza
   const strippedNoPrefix = rawCodigo.includes('-')
     ? normalizeCompactCode(rawCodigo.split('-').slice(1).join(''))
     : compactCodigo;
 
   const scored = [];
   for (const p of productos) {
-    let score = 0;
+    const prodFullText = [p.descripcion, p.modelo_vehiculo].filter(Boolean).join(' ');
+    const prodSplit = splitTokens(prodFullText);
+    const prodVehicleSet = new Set(prodSplit.vehicleTokens);
+
+    // Verificar choque de tipo de repuesto (si ambos especifican grupo distinto, p.ej. AMORT vs LAPIZ)
+    let partCompatible = itemSplit.partGroups.size === 0 || prodSplit.partGroups.size === 0;
+    let samePartGroup = false;
+    for (const g of itemSplit.partGroups) {
+      if (prodSplit.partGroups.has(g)) {
+        partCompatible = true;
+        samePartGroup = true;
+      }
+    }
+
+    // Coincidencia de vehículo/modelo específico (SIGNO, VITARA, CANTER, COROLLA...)
+    let vehicleHits = 0;
+    for (const vt of itemSplit.vehicleTokens) {
+      if (vt.length >= 3 && prodVehicleSet.has(vt)) {
+        vehicleHits += 1;
+      }
+    }
+
+    // Chequear si la parte alfanumérica sin prefijo coincide (ej. K4242085000 en referencia)
     const pCod = normalizeCompactCode(p.codigo_corto);
     const pRef = normalizeCompactCode(p.referencia);
-
-    if (strippedNoPrefix.length >= 4) {
+    let codeScore = 0;
+    if (strippedNoPrefix.length >= 5) {
       if (pCod === strippedNoPrefix || pRef === strippedNoPrefix) {
-        score += 90;
+        codeScore = 95;
       } else if (
-        (pCod && (pCod.includes(strippedNoPrefix) || strippedNoPrefix.includes(pCod))) ||
-        (pRef && (pRef.includes(strippedNoPrefix) || strippedNoPrefix.includes(pRef)))
+        (pRef && pRef.includes(strippedNoPrefix)) ||
+        (pCod && pCod.includes(strippedNoPrefix))
       ) {
-        if (Math.min(pCod.length || 99, strippedNoPrefix.length) >= 4 || Math.min(pRef.length || 99, strippedNoPrefix.length) >= 4) {
-          score += 65;
+        // Solo puntuar coincidencia parcial de código si coincide también algún vehículo o tipo de pieza compatible
+        if (vehicleHits > 0 || (itemSplit.vehicleTokens.length === 0 && partCompatible)) {
+          codeScore = 68;
         }
       }
     }
 
-    if (descTokens.length > 0) {
-      const prodText = [p.descripcion, p.modelo_vehiculo, p.marca_producto || p.marca, p.linea]
-        .filter(Boolean)
-        .join(' ')
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .toUpperCase();
-
-      let tokenHits = 0;
-      for (const tok of descTokens) {
-        if (prodText.includes(tok)) {
-          tokenHits += tok.length >= 5 ? 16 : 9;
-        }
-      }
-      score += Math.min(tokenHits, 75);
+    // Regla clave anti-falsos positivos:
+    // Palabras genéricas (LAPIZ + ESTAB + DEL) por sí solas NUNCA sugieren un repuesto de otro carro.
+    let descScore = 0;
+    if (vehicleHits > 0 && partCompatible) {
+      descScore = vehicleHits * 35 + (samePartGroup ? 25 : 0);
     }
 
-    if (score >= 28) {
-      scored.push({ product: p, score });
+    const totalScore = codeScore + descScore;
+    if (totalScore >= 60) {
+      scored.push({ product: p, score: totalScore });
     }
   }
 
@@ -208,7 +284,7 @@ export function matchProductCandidates(
   if (candidates.length > 0) {
     return {
       matchType: 'sugerido',
-      matchedProduct: scored[0].score >= 85 ? candidates[0] : null,
+      matchedProduct: scored[0].score >= 95 ? candidates[0] : null,
       suggestedProduct: candidates[0],
       candidates,
     };

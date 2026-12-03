@@ -59,7 +59,7 @@ Reglas estrictas:
 4. FOTOS ROTADAS O VARIAS PÁGINAS: Lee correctamente aunque la imagen esté girada 90°, 180° o 270°. Si hay varias páginas del mismo documento, concatena todos los renglones de mercancía en un único arreglo "items", omitiendo filas repetidas de cabecera o "van/vienen".
 5. IGNORA ANOTACIONES A MANO AL MARGEN: Cálculos escritos a bolígrafo fuera de las columnas impresas (ej. multiplicaciones sueltas al borde derecho) deben ignorarse. Extrae las filas impresas de repuestos. Si algún número de cantidad o precio tiene una corrección/tachón manuscrito encima que genera duda, extrae el valor más probable y explícalo brevemente en "nota_alerta".
 6. MONEDA E IVA: Identifica si los montos están en "USD" o "VES". Si los precios unitarios son antes de IVA y el IVA se suma al final (ej. Monto Bruto + IVA = Total), pon precios_incluyen_iva=false.
-7. VALORES NUMÉRICOS: Usa 0 si algún campo numérico del pie no aparece impreso. Asegúrate de conservar los decimales exactos (ej. 16.84).`;
+7. VALORES NUMÉRICOS Y DECIMALES EXACTOS: Usa 0 si algún campo numérico del pie no aparece impreso. NUNCA redondees ni trunques precios ni subtotales a enteros: lee con precisión todos los centavos después del punto o coma (ej. 8.05, 11.49, 4.93, 16.84), comprobando que cantidad × costo_unitario = subtotal en cada renglón.`;
 
 async function verificarSesionSupabase(authHeader) {
   if (!authHeader || !authHeader.startsWith('Bearer ')) {

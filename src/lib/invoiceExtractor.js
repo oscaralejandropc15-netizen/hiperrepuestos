@@ -1,11 +1,21 @@
 import { supabase } from './supabaseClient';
 
 const MAX_PAGES_TOTAL = 6;
-const MAX_IMAGE_DIM = 1600;
-const JPEG_QUALITY = 0.84;
+const MAX_IMAGE_DIM = 1800;
+const JPEG_QUALITY = 0.9;
+const SMALL_LOSSLESS_BYTES = 650 * 1024;
 
 function readFileAsArrayBuffer(file) {
   return file.arrayBuffer();
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error(`No se pudo leer "${file.name}".`));
+    reader.readAsDataURL(file);
+  });
 }
 
 async function compressImageElementToJpeg(bitmapOrImg, origW, origH) {
@@ -29,6 +39,13 @@ async function compressImageFile(file) {
     try {
       const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
       try {
+        if (
+          file.size <= SMALL_LOSSLESS_BYTES &&
+          Math.max(bitmap.width, bitmap.height) <= MAX_IMAGE_DIM &&
+          /^(image\/png|image\/jpeg|image\/webp)$/i.test(file.type || '')
+        ) {
+          return await readFileAsDataUrl(file);
+        }
         return await compressImageElementToJpeg(bitmap, bitmap.width, bitmap.height);
       } finally {
         bitmap.close?.();

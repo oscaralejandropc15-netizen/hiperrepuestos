@@ -30,27 +30,39 @@ import {
   normalizeCodigo,
   computeInvoiceHash,
   convertirMontoAUsdNeto,
+  extractSearchHints,
   matchProductCandidates,
   evaluateImportedRowHealth,
 } from '../lib/invoiceMatching';
 
 function SelectorProductoInline({ row, productos, onSelect, onCrearExpress }) {
-  const [busqueda, setBusqueda] = useState(row.codigo_proveedor || '');
+  const [busqueda, setBusqueda] = useState('');
   const [abierto, setAbierto] = useState(false);
+
+  const hints = useMemo(
+    () => extractSearchHints(row.descripcion_proveedor, row.codigo_proveedor),
+    [row.descripcion_proveedor, row.codigo_proveedor]
+  );
 
   const resultados = useMemo(() => {
     const q = (busqueda || '').trim().toLowerCase();
     if (!q) return row.candidates || [];
+    const tokens = q.split(/\s+/).filter(Boolean);
     return productos
       .filter((p) => {
-        const c = (p.codigo_corto || '').toLowerCase();
-        const r = (p.referencia || '').toLowerCase();
-        const d = (p.descripcion || '').toLowerCase();
-        const m = (p.marca_producto || p.marca || '').toLowerCase();
-        const v = (p.modelo_vehiculo || '').toLowerCase();
-        return c.includes(q) || r.includes(q) || d.includes(q) || m.includes(q) || v.includes(q);
+        const haystack = [
+          p.codigo_corto,
+          p.referencia,
+          p.descripcion,
+          p.marca_producto || p.marca,
+          p.modelo_vehiculo,
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        return tokens.every((tok) => haystack.includes(tok));
       })
-      .slice(0, 8);
+      .slice(0, 12);
   }, [busqueda, productos, row.candidates]);
 
   if (row.producto && !row.editandoProducto) {
@@ -135,14 +147,26 @@ function SelectorProductoInline({ row, productos, onSelect, onCrearExpress }) {
             type="text"
             autoComplete="off"
             value={busqueda}
-            onFocus={() => setAbierto(true)}
+            onFocus={() => {
+              if (busqueda.trim() || (row.candidates || []).length > 0) setAbierto(true);
+            }}
             onChange={(e) => {
               setBusqueda(e.target.value);
               setAbierto(true);
             }}
-            placeholder="Buscar en tu catálogo por código, nombre o vehículo..."
-            className="input-field h-10 sm:h-9 pl-8 pr-2 text-xs"
+            placeholder="Buscar en tu catálogo (ej. signo, vitara, amort)..."
+            className="input-field h-10 sm:h-9 pl-8 pr-8 text-xs"
           />
+          {busqueda && (
+            <button
+              type="button"
+              onClick={() => setBusqueda('')}
+              aria-label="Limpiar búsqueda"
+              className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
         <button
           type="button"
@@ -154,6 +178,25 @@ function SelectorProductoInline({ row, productos, onSelect, onCrearExpress }) {
           <span>Nuevo</span>
         </button>
       </div>
+
+      {hints.length > 0 && (
+        <div className="flex items-center gap-1 flex-wrap">
+          <span className="text-[10px] text-slate-400 mr-0.5">Buscar rápido:</span>
+          {hints.map((h) => (
+            <button
+              key={h}
+              type="button"
+              onClick={() => {
+                setBusqueda(h);
+                setAbierto(true);
+              }}
+              className="px-2 py-0.5 rounded-md bg-slate-100 hover:bg-red-50 dark:bg-white/[0.06] dark:hover:bg-red-500/15 text-[10px] font-semibold text-slate-600 dark:text-slate-300 hover:text-red-700 dark:hover:text-red-300 cursor-pointer transition-colors"
+            >
+              {h}
+            </button>
+          ))}
+        </div>
+      )}
 
       {abierto && (
         <div className="max-h-48 overflow-y-auto rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#0b1120] divide-y divide-slate-100 dark:divide-white/[0.06] shadow-lg">
@@ -1128,6 +1171,16 @@ export default function ImportadorFacturaModal({
         </div>
 
         {/* Footer */}
+        {step === 'review' && !brutoCuadra && docBrutoEsperado > 0 && (
+          <div className="px-3.5 py-2 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-300 dark:border-amber-500/30 text-[11px] text-amber-900 dark:text-amber-200 flex items-center gap-2 shrink-0">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
+            <span>
+              Atención: La suma de filas ({resumenEvaluado.sumaBrutoDoc.toFixed(2)}) no coincide con
+              el monto bruto del pie de factura ({docBrutoEsperado.toFixed(2)}). Verifica centavos o
+              cantidades arriba.
+            </span>
+          </div>
+        )}
         <div className="pt-3 border-t border-slate-200 dark:border-white/[0.08] flex flex-col-reverse sm:flex-row sm:items-center justify-between gap-2 shrink-0">
           {step === 'upload' ? (
             <>
