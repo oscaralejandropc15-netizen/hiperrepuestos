@@ -19,6 +19,8 @@ const CORRELATIVO_CACHE_KEY = 'correlativo:siguiente';
 const HISTORIAL_CACHE_KEY = 'historial:guias';
 const HISTORIAL_ANULADAS_CACHE_KEY = 'historial:anuladas';
 const CXC_CACHE_KEY = 'cxc:lista';
+const RECEPCIONES_CACHE_KEY = 'recepciones:lista';
+const EQUIVALENCIAS_CACHE_PREFIX = 'equivalencias:';
 
 const DEFAULT_CATALOGO_LIMIT = 1000;
 const CATALOGO_SOFT_TTL_MS = 2 * 60 * 1000;
@@ -26,9 +28,11 @@ const CATALOGO_HARD_TTL_MS = 12 * 60 * 60 * 1000;
 const CORRELATIVO_TTL_MS = 3 * 60 * 1000;
 const ANULADAS_TTL_MS = 10 * 60 * 1000;
 const CXC_TTL_MS = 5 * 60 * 1000;
+const RECEPCIONES_TTL_MS = 3 * 60 * 1000;
+const EQUIVALENCIAS_TTL_MS = 10 * 60 * 1000;
 const CATALOGO_LOCAL_KEY = 'hr_sb_catalogo_v2';
 const SESSION_CACHE_PREFIX = 'hr_sb_cache_v1:';
-const SESSION_PERSISTED_PREFIXES = ['correlativo:', 'historial:', 'cxc:'];
+const SESSION_PERSISTED_PREFIXES = ['correlativo:', 'historial:', 'cxc:', 'recepciones:', 'equivalencias:'];
 
 function isSessionPersistedKey(key) {
   return SESSION_PERSISTED_PREFIXES.some((prefix) => String(key).startsWith(prefix));
@@ -539,4 +543,156 @@ export async function buscarClientesCached(tipo, valor, { variantesCedula = [] }
 
 export function invalidateClientesCache() {
   invalidateCache('cliente:');
+}
+
+export function isMissingTableError(error) {
+  if (!error) return false;
+  const code = String(error.code || '');
+  const msg = String(error.message || '').toLowerCase();
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    msg.includes('does not exist') ||
+    msg.includes('could not find the table')
+  );
+}
+
+const RECEPCIONES_COLUMNS =
+  'id, proveedor_norm, proveedor_nombre, numero_documento, fecha_documento, moneda, tasa_bcv, monto_bruto_usd, iva_usd, total_usd, total_renglones, total_piezas, firma_hash, origen, items_json, estado, motivo_anulacion, stock_revertido, notas, usuario_email, created_at';
+
+/**
+ * Últimas recepciones de mercancía desde Supabase, acotadas y cacheadas para Supabase Free.
+ */
+export async function getRecepcionesCached({ force = false, limit = 50 } = {}) {
+  const key = `${RECEPCIONES_CACHE_KEY}:${limit}`;
+  return fetchWithCache(
+    key,
+    async () => {
+      try {
+        const { data, error } = await supabase
+          .from('recepciones_mercancia')
+          .select(RECEPCIONES_COLUMNS)
+          .order('created_at', { ascending: false })
+          .limit(limit);
+
+        if (error) {
+          if (isMissingTableError(error)) {
+            return { items: [], tableMissing: true };
+          }
+          throw error;
+        }
+        return { items: data || [], tableMissing: false };
+      } catch (err) {
+        if (isMissingTableError(err)) {
+          return { items: [], tableMissing: true };
+        }
+        throw err;
+      }
+    },
+    { ttlMs: RECEPCIONES_TTL_MS, force }
+  );
+}
+
+export function invalidateRecepcionesCache() {
+  invalidateCache(RECEPCIONES_CACHE_KEY);
+}
+
+/**
+ * Equivalencias aprendidas por proveedor (codigo_proveedor -> producto_id).
+ */
+export async function getEquivalenciasProveedorCached(proveedorNorm, { force = false } = {}) {
+  const prov = String(proveedorNorm || '').trim().toUpperCase();
+  if (!prov) return { items: [], tableMissing: false };
+
+  return fetchWithCache(
+    `${EQUIVALENCIAS_CACHE_PREFIX}${prov}`,
+    async () => {
+      try {
+        const { data, error } = await supabase
+          .from('equivalencias_proveedor')
+          .select('codigo_proveedor_norm, producto_id')
+          .eq('proveedor_norm', prov)
+          .limit(500);
+
+        if (error) {
+          if (isMissingTableError(error)) {
+            return { items: [], tableMissing: true };
+          }
+          throw error;
+        }
+        return { items: data || [], tableMissing: false };
+      } catch (err) {
+        if (isMissingTableError(err)) {
+          return { items: [], tableMissing: true };
+        }
+        throw err;
+      }
+    },
+    { ttlMs: EQUIVALENCIAS_TTL_MS, force }
+  );
+}
+
+export function invalidateEquivalenciasCache(proveedorNorm) {
+  if (proveedorNorm) {
+    invalidateCache(`${EQUIVALENCIAS_CACHE_PREFIX}${String(proveedorNorm).trim().toUpperCase()}`);
+    return;
+  }
+  invalidateCache(EQUIVALENCIAS_CACHE_PREFIX);
+}
+
+/**
+ * Verificación ultraligera (~200 bytes) anti-duplicados entre todos los dispositivos.
+ */
+export async function checkRecepcionDuplicada({
+  proveedorNorm = '',
+  numeroDocumento = '',
+  firmaHash = '',
+} = {}) {
+  const prov = String(proveedorNorm || '').trim().toUpperCase();
+  const doc = String(numeroDocumento || '').trim().toUpperCase();
+  const cols = 'id, proveedor_nombre, numero_documento, fecha_documento, total_usd, usuario_email, created_at';
+
+  try {
+    if (prov && doc) {
+      const { data, error } = await supabase
+        .from('recepciones_mercancia')
+        .select(cols)
+        .eq('estado', 'activa')
+        .eq('proveedor_norm', prov)
+        .eq('numero_documento', doc)
+        .limit(1)
+        .maybeSingle();
+
+      if (error) {
+        if (isMissingTableError(error)) return { duplicado: null, motivo: null, tableMissing: true };
+        throw error;
+      }
+      if (data) {
+        return { duplicado: data, motivo: 'documento', tableMissing: false };
+      }
+    }
+
+    if (firmaHash) {
+      const { data, error } = await supabase
+        .from('recepciones_mercancia')
+        .select(cols)
+        .eq('estado', 'activa')
+        .eq('firma_hash', firmaHash)
+        .limit(1)
+        .maybeSingle();
+
+      if (error) {
+        if (isMissingTableError(error)) return { duplicado: null, motivo: null, tableMissing: true };
+        throw error;
+      }
+      if (data) {
+        return { duplicado: data, motivo: 'contenido', tableMissing: false };
+      }
+    }
+
+    return { duplicado: null, motivo: null, tableMissing: false };
+  } catch (err) {
+    if (isMissingTableError(err)) return { duplicado: null, motivo: null, tableMissing: true };
+    throw err;
+  }
 }

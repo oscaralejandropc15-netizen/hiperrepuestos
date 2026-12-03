@@ -22,17 +22,24 @@ import {
   Archive,
   DollarSign,
   AlertCircle,
+  Sparkles,
 } from 'lucide-react';
 import { supabase } from '../lib/supabaseClient';
 import {
   getCatalogoCached,
   getCachedCatalogoSync,
   invalidateCatalogoCache,
+  getRecepcionesCached,
+  invalidateRecepcionesCache,
+  invalidateEquivalenciasCache,
+  checkRecepcionDuplicada,
+  isMissingTableError,
 } from '../lib/queryCache';
 import { formatUSD, formatVES, formatDate, parseVenezuelanNumber } from '../lib/formatters';
 import { getBackdropProps } from '../lib/modalBackdrop';
 import { useFloatingDropdown } from '../lib/floatingDropdown';
 import { obtenerFotoRepuesto } from '../lib/repuestosImagenes';
+import { normalizeProveedor, normalizeCodigo, computeInvoiceHash } from '../lib/invoiceMatching';
 import {
   getDeletedRecepciones,
   recordDeletedRecepcion,
@@ -44,6 +51,7 @@ import {
   clearDeletedProductos,
 } from '../lib/auditHistory';
 import ModalZoomRepuesto from './ModalZoomRepuesto';
+import ImportadorFacturaModal from './ImportadorFacturaModal';
 import ConfirmModal from './ui/ConfirmModal';
 import ToastNotification from './ui/ToastNotification';
 import PaginationBar from './ui/PaginationBar';
@@ -96,9 +104,14 @@ export default function ModuloIngresoMercancia({
   );
 
   const [proveedor, setProveedor] = useState('');
+  const [numeroDocumento, setNumeroDocumento] = useState('');
   const [fechaRecepcion, setFechaRecepcion] = useState(() => new Date().toISOString().split('T')[0]);
   const [notasOperativas, setNotasOperativas] = useState('');
+  const [origenRecepcion, setOrigenRecepcion] = useState('manual');
+  const [firmaHashImportada, setFirmaHashImportada] = useState('');
+  const [equivalenciasPendientes, setEquivalenciasPendientes] = useState([]);
   const [renglones, setRenglones] = useState([]);
+  const [modalImportadorAbierto, setModalImportadorAbierto] = useState(false);
 
   const [guardando, setGuardando] = useState(false);
   const [notificacionExito, setNotificacionExito] = useState(null);
@@ -141,21 +154,28 @@ export default function ModuloIngresoMercancia({
     setTimeout(() => setToast(null), 4000);
   };
 
-  const abrirModalCrearExpress = (rowId, texto = '') => {
+  const abrirModalCrearExpress = (rowId, texto = '', prefill = null, onCreated = null) => {
     const t = (texto || '').trim();
     const pareceCodigo = t.length > 0 && (!t.includes(' ') || t.length <= 8);
+    const costoPre =
+      prefill?.costo_usd !== undefined && prefill?.costo_usd !== ''
+        ? Number(prefill.costo_usd) || ''
+        : '';
+    const precioSugerido =
+      costoPre > 0 ? Number((costoPre * 1.35).toFixed(2)) : '';
+
     setFormNuevoProd({
-      codigo_corto: pareceCodigo ? t.toUpperCase() : '',
-      referencia: '',
-      descripcion: !pareceCodigo ? t.toUpperCase() : '',
-      marca: '',
-      modelo_vehiculo: '',
-      linea: 'Tren Delantero y Dirección',
-      costo_usd: '',
-      precio_detal_usd: '',
+      codigo_corto: (prefill?.codigo_corto || (pareceCodigo ? t : '')).toUpperCase(),
+      referencia: (prefill?.referencia || '').toUpperCase(),
+      descripcion: (prefill?.descripcion || (!pareceCodigo ? t : '')).toUpperCase(),
+      marca: (prefill?.marca || '').toUpperCase(),
+      modelo_vehiculo: prefill?.modelo_vehiculo || '',
+      linea: prefill?.linea || 'Tren Delantero y Dirección',
+      costo_usd: costoPre,
+      precio_detal_usd: precioSugerido,
       margen: '35',
     });
-    setModalCrearExpress({ rowId });
+    setModalCrearExpress({ rowId, onCreated });
   };
 
   const guardarProductoExpress = async (e) => {
@@ -199,7 +219,9 @@ export default function ModuloIngresoMercancia({
       const { data, error } = await supabase.from('productos').insert(payload).select().single();
       if (error) throw error;
 
-      if (modalCrearExpress?.rowId) {
+      if (typeof modalCrearExpress?.onCreated === 'function') {
+        modalCrearExpress.onCreated(data);
+      } else if (modalCrearExpress?.rowId) {
         seleccionarProductoEnRenglon(modalCrearExpress.rowId, data);
         if (costoNum > 0) {
           actualizarRenglon(modalCrearExpress.rowId, 'costo_unitario', costoNum);
@@ -241,6 +263,53 @@ export default function ModuloIngresoMercancia({
       return [];
     }
   });
+  const [recepcionesRemotas, setRecepcionesRemotas] = useState([]);
+
+  const mapRemoteRecepcionToRecord = useCallback((row) => {
+    const tasa = parseFloat(row.tasa_bcv) || 1;
+    const totalUsd = parseFloat(row.total_usd) || parseFloat(row.monto_bruto_usd) || 0;
+    return {
+      id: row.id,
+      remote_id: row.id,
+      fecha: row.fecha_documento || (row.created_at ? row.created_at.split('T')[0] : ''),
+      fechaHoraRegistro: row.created_at,
+      proveedor: row.proveedor_nombre,
+      proveedor_norm: row.proveedor_norm,
+      numero_documento: row.numero_documento || '',
+      firma_hash: row.firma_hash || '',
+      origen: row.origen || 'manual',
+      notas: row.notas || '',
+      usuario_email: row.usuario_email || '',
+      total_renglones: row.total_renglones || 0,
+      total_piezas: row.total_piezas || 0,
+      total_costo_usd: totalUsd,
+      total_costo_ves: totalUsd * tasa,
+      tasa_bcv: tasa,
+      items: Array.isArray(row.items_json) ? row.items_json : [],
+      estado: row.estado || 'activa',
+      motivo_eliminacion: row.motivo_anulacion || '',
+      stock_revertido: Boolean(row.stock_revertido),
+      eliminado_en: row.estado === 'anulada' ? row.updated_at || row.created_at : null,
+    };
+  }, []);
+
+  const recargarRecepcionesRemotas = useCallback(
+    async (force = false) => {
+      try {
+        const res = await getRecepcionesCached({ force, limit: 50 });
+        if (!res?.tableMissing) {
+          setRecepcionesRemotas((res.items || []).map(mapRemoteRecepcionToRecord));
+        }
+      } catch (err) {
+        console.warn('Error cargando recepciones desde Supabase:', err);
+      }
+    },
+    [mapRemoteRecepcionToRecord]
+  );
+
+  useEffect(() => {
+    recargarRecepcionesRemotas(false);
+  }, [recargarRecepcionesRemotas]);
 
   useEffect(() => {
     try {
@@ -254,8 +323,40 @@ export default function ModuloIngresoMercancia({
     if (vistaTab === 'historico') {
       setEliminadosRecepciones(getDeletedRecepciones());
       setEliminadosProductos(getDeletedProductos());
+      recargarRecepcionesRemotas(false);
     }
-  }, [vistaTab]);
+  }, [vistaTab, recargarRecepcionesRemotas]);
+
+  const recepcionesActivasCombinadas = useMemo(() => {
+    const remotasActivas = recepcionesRemotas.filter((r) => r.estado !== 'anulada');
+    const seenIds = new Set(remotasActivas.map((r) => r.remote_id || r.id));
+    const localesSoloPendientes = historialRecepciones.filter(
+      (r) => !r.remote_id || !seenIds.has(r.remote_id)
+    );
+    // Filtrar también locales cuyo remote_id aparece como anulado en Supabase
+    const anuladasRemotasIds = new Set(
+      recepcionesRemotas.filter((r) => r.estado === 'anulada').map((r) => r.remote_id)
+    );
+    return [
+      ...remotasActivas,
+      ...localesSoloPendientes.filter((r) => !r.remote_id || !anuladasRemotasIds.has(r.remote_id)),
+    ];
+  }, [recepcionesRemotas, historialRecepciones]);
+
+  const eliminadosRecepcionesCombinados = useMemo(() => {
+    const remotasAnuladas = recepcionesRemotas
+      .filter((r) => r.estado === 'anulada')
+      .map((r) => ({
+        ...r,
+        audit_id: r.remote_id || r.id,
+        tipo_audit: 'recepcion_eliminada',
+      }));
+    const seenRemoteIds = new Set(remotasAnuladas.map((r) => r.remote_id || r.audit_id));
+    const localesExtras = eliminadosRecepciones.filter(
+      (r) => !r.remote_id || !seenRemoteIds.has(r.remote_id)
+    );
+    return [...remotasAnuladas, ...localesExtras];
+  }, [recepcionesRemotas, eliminadosRecepciones]);
 
   const solicitarEliminarRecepcion = (rec) => {
     setRecepcionAEliminar(rec);
@@ -293,18 +394,42 @@ export default function ModuloIngresoMercancia({
         }
       }
 
-      const actualizados = recordDeletedRecepcion(recepcionAEliminar, {
-        motivo: motivoEliminacionRec,
-        stockRevertido,
-      });
-      setEliminadosRecepciones(actualizados);
-      setHistorialRecepciones((prev) => prev.filter((r) => r.id !== recepcionAEliminar.id));
+      if (recepcionAEliminar.remote_id) {
+        const { error: errRemote } = await supabase
+          .from('recepciones_mercancia')
+          .update({
+            estado: 'anulada',
+            motivo_anulacion: motivoEliminacionRec.trim() || 'Anulada desde histórico',
+            stock_revertido: stockRevertido,
+          })
+          .eq('id', recepcionAEliminar.remote_id);
+
+        if (errRemote && !isMissingTableError(errRemote)) {
+          throw new Error(errRemote.message);
+        }
+        invalidateRecepcionesCache();
+        await recargarRecepcionesRemotas(true);
+      } else {
+        const actualizados = recordDeletedRecepcion(recepcionAEliminar, {
+          motivo: motivoEliminacionRec,
+          stockRevertido,
+        });
+        setEliminadosRecepciones(actualizados);
+      }
+
+      setHistorialRecepciones((prev) =>
+        prev.filter(
+          (r) =>
+            r.id !== recepcionAEliminar.id &&
+            (!recepcionAEliminar.remote_id || r.remote_id !== recepcionAEliminar.remote_id)
+        )
+      );
       setRecepcionAEliminar(null);
       setRecepcionDetalleModal(null);
       mostrarToast(
         stockRevertido
-          ? 'Entrada movida a Eliminados y stock descontado del inventario.'
-          : 'Entrada movida al registro de Eliminados.',
+          ? 'Entrada anulada y stock descontado del inventario.'
+          : 'Entrada movida a Eliminados (puedes recargar el documento si lo necesitas).',
         'warning'
       );
     } catch (err) {
@@ -314,28 +439,77 @@ export default function ModuloIngresoMercancia({
     }
   };
 
-  const restaurarRecepcionEliminada = (rec) => {
+  const restaurarRecepcionEliminada = async (rec) => {
     if (!rec) return;
-    const { audit_id, tipo_audit, eliminado_en, motivo_eliminacion, stock_revertido, ...limpia } = rec;
-    setHistorialRecepciones((prev) => [
-      { ...limpia, id: limpia.id || `REC-${Date.now()}` },
-      ...prev.filter((r) => r.id !== limpia.id),
-    ]);
-    setEliminadosRecepciones(removeDeletedRecepcion(audit_id));
-    mostrarToast(
-      rec.stock_revertido
-        ? 'Registro restaurado a Entradas (nota: su stock había sido revertido anteriormente).'
-        : 'Entrada restaurada al histórico activo.',
-      'success'
-    );
+    try {
+      if (rec.remote_id) {
+        const { error } = await supabase
+          .from('recepciones_mercancia')
+          .update({
+            estado: 'activa',
+            motivo_anulacion: null,
+          })
+          .eq('id', rec.remote_id);
+
+        if (error) {
+          if (error.code === '23505') {
+            mostrarToast(
+              'No se puede restaurar: ya existe otra recepción activa con el mismo proveedor y número de documento.',
+              'error'
+            );
+            return;
+          }
+          throw error;
+        }
+        invalidateRecepcionesCache();
+        await recargarRecepcionesRemotas(true);
+      } else {
+        const { audit_id, tipo_audit, eliminado_en, motivo_eliminacion, stock_revertido, ...limpia } = rec;
+        setHistorialRecepciones((prev) => [
+          { ...limpia, id: limpia.id || `REC-${Date.now()}` },
+          ...prev.filter((r) => r.id !== limpia.id),
+        ]);
+        setEliminadosRecepciones(removeDeletedRecepcion(audit_id));
+      }
+
+      mostrarToast(
+        rec.stock_revertido
+          ? 'Registro restaurado a Entradas (nota: su stock había sido revertido anteriormente).'
+          : 'Entrada restaurada al histórico activo.',
+        'success'
+      );
+    } catch (err) {
+      mostrarToast('No se pudo restaurar la entrada: ' + err.message, 'error');
+    }
   };
 
-  const totalEliminadosMercancia = eliminadosRecepciones.length + eliminadosProductos.length;
+  const borrarRecepcionEliminadaDefinitivo = async (reg) => {
+    try {
+      if (reg.remote_id) {
+        const { error } = await supabase
+          .from('recepciones_mercancia')
+          .delete()
+          .eq('id', reg.remote_id);
+        if (error && !isMissingTableError(error)) {
+          throw error;
+        }
+        invalidateRecepcionesCache();
+        await recargarRecepcionesRemotas(true);
+      }
+      setEliminadosRecepciones(removeDeletedRecepcion(reg.audit_id));
+      mostrarToast('Eliminado definitivo de la papelera.', 'success');
+    } catch (err) {
+      mostrarToast('No se pudo borrar: ' + err.message, 'error');
+    }
+  };
+
+  const totalEliminadosMercancia =
+    eliminadosRecepcionesCombinados.length + eliminadosProductos.length;
 
   const registrosHistoricoFiltrados = useMemo(() => {
-    const entradasActivas = historialRecepciones.map((r) => ({
+    const entradasActivas = recepcionesActivasCombinadas.map((r) => ({
       ...r,
-      audit_id: r.id,
+      audit_id: r.remote_id || r.id,
       tipo_audit: 'entrada_activa',
       fecha_orden: r.fechaHoraRegistro || r.fecha || 0,
     }));
@@ -344,9 +518,9 @@ export default function ModuloIngresoMercancia({
     if (subTabHistorico === 'entradas') {
       base = entradasActivas;
     } else if (subTabHistorico === 'eliminados') {
-      base = [...eliminadosRecepciones, ...eliminadosProductos];
+      base = [...eliminadosRecepcionesCombinados, ...eliminadosProductos];
     } else {
-      base = [...entradasActivas, ...eliminadosRecepciones, ...eliminadosProductos];
+      base = [...entradasActivas, ...eliminadosRecepcionesCombinados, ...eliminadosProductos];
     }
 
     const ahora = new Date();
@@ -373,6 +547,8 @@ export default function ModuloIngresoMercancia({
             );
             const matchRec =
               (item.proveedor || '').toLowerCase().includes(term) ||
+              (item.numero_documento || '').toLowerCase().includes(term) ||
+              (item.usuario_email || '').toLowerCase().includes(term) ||
               (item.notas || '').toLowerCase().includes(term) ||
               (item.motivo_eliminacion || '').toLowerCase().includes(term) ||
               matchItems;
@@ -409,8 +585,8 @@ export default function ModuloIngresoMercancia({
           new Date(a.eliminado_en || a.fecha_orden || a.fechaHoraRegistro || a.fecha || 0)
       );
   }, [
-    historialRecepciones,
-    eliminadosRecepciones,
+    recepcionesActivasCombinadas,
+    eliminadosRecepcionesCombinados,
     eliminadosProductos,
     subTabHistorico,
     busquedaHist,
@@ -425,16 +601,16 @@ export default function ModuloIngresoMercancia({
   );
 
   const resumenHistKpi = useMemo(() => {
-    const totalUnidades = historialRecepciones.reduce(
+    const totalUnidades = recepcionesActivasCombinadas.reduce(
       (acc, r) => acc + (parseInt(r.total_piezas, 10) || 0),
       0
     );
-    const totalUsd = historialRecepciones.reduce(
+    const totalUsd = recepcionesActivasCombinadas.reduce(
       (acc, r) => acc + (parseFloat(r.total_costo_usd) || 0),
       0
     );
     return { totalUnidades, totalUsd };
-  }, [historialRecepciones]);
+  }, [recepcionesActivasCombinadas]);
 
   const agregarRenglon = () => {
     setRenglones((prev) => [
@@ -478,19 +654,56 @@ export default function ModuloIngresoMercancia({
 
   const ejecutarResetear = () => {
     setProveedor('');
+    setNumeroDocumento('');
     setFechaRecepcion(new Date().toISOString().split('T')[0]);
     setNotasOperativas('');
+    setOrigenRecepcion('manual');
+    setFirmaHashImportada('');
+    setEquivalenciasPendientes([]);
     setRenglones([]);
     setNotificacionExito(null);
     setConfirmState(null);
   };
 
   const solicitarResetear = () => {
-    if (renglones.length > 0 || proveedor || notasOperativas) {
+    if (renglones.length > 0 || proveedor || numeroDocumento || notasOperativas) {
       setConfirmState({ type: 'reset' });
     } else {
       ejecutarResetear();
     }
+  };
+
+  const aplicarImportacionFactura = (payload) => {
+    const filas = payload?.filas || [];
+    if (filas.length === 0) return;
+
+    setProveedor(payload.proveedor || '');
+    setNumeroDocumento(payload.numero_documento || '');
+    if (payload.fecha_documento) {
+      setFechaRecepcion(payload.fecha_documento);
+    }
+    setOrigenRecepcion('importada');
+    setFirmaHashImportada(payload.firma_hash || '');
+    setEquivalenciasPendientes(payload.equivalencias || []);
+
+    const nuevosRenglones = filas.map((f, idx) => ({
+      id: `imp-row-${Date.now()}-${idx}`,
+      producto_id: f.producto_id,
+      producto: f.producto,
+      codigo_proveedor: f.codigo_proveedor || '',
+      cantidad: parseInt(f.cantidad, 10) || 1,
+      costo_unitario: f.costo_unitario_usd ?? '',
+      busqueda: '',
+      buscando: false,
+    }));
+
+    setRenglones(nuevosRenglones);
+    setNotificacionExito(null);
+    setModalImportadorAbierto(false);
+    mostrarToast(
+      `${nuevosRenglones.length} producto(s) cargados desde la factura. Revisa y pulsa Finalizar recepción masiva.`,
+      'success'
+    );
   };
 
   const totales = useMemo(() => {
@@ -543,9 +756,47 @@ export default function ModuloIngresoMercancia({
   const procesarRecepcionConfirmada = async () => {
     const renglonesValidos = renglones.filter((r) => r.producto_id && r.producto);
     const nombreProveedor = (proveedor || 'PROVEEDOR GENERAL').trim();
+    const provNorm = normalizeProveedor(nombreProveedor);
+    const docNorm = normalizeCodigo(numeroDocumento);
 
     setGuardando(true);
     try {
+      const firmaHash =
+        firmaHashImportada ||
+        computeInvoiceHash({
+          proveedor: nombreProveedor,
+          fecha: fechaRecepcion,
+          totalUsd: totales.totalCostoUSD,
+          items: renglonesValidos.map((r) => ({
+            codigo_proveedor: r.codigo_proveedor || r.producto?.codigo_corto,
+            cantidad: r.cantidad,
+          })),
+        });
+
+      // 1. Validación anti-duplicados ANTES de tocar el stock en Supabase
+      const dupLocal = recepcionesActivasCombinadas.find((r) => {
+        if (docNorm && normalizeProveedor(r.proveedor) === provNorm && normalizeCodigo(r.numero_documento) === docNorm) {
+          return true;
+        }
+        return Boolean(firmaHash && r.firma_hash && r.firma_hash === firmaHash);
+      });
+      if (dupLocal) {
+        throw new Error(
+          `¡Factura duplicada! Ya existe una entrada activa para ${dupLocal.proveedor || nombreProveedor}${dupLocal.numero_documento ? ` (Nro. ${dupLocal.numero_documento})` : ''}.`
+        );
+      }
+
+      const dupRemota = await checkRecepcionDuplicada({
+        proveedorNorm: provNorm,
+        numeroDocumento: docNorm,
+        firmaHash,
+      });
+      if (dupRemota?.duplicado) {
+        throw new Error(
+          `¡Factura duplicada bloqueada! ${dupRemota.duplicado.proveedor_nombre || nombreProveedor} (Doc: ${dupRemota.duplicado.numero_documento || docNorm || 'S/N'}) ya fue cargada${dupRemota.duplicado.usuario_email ? ` por ${dupRemota.duplicado.usuario_email}` : ''}.`
+        );
+      }
+
       const ahoraISO = new Date().toISOString();
       const itemsGuardados = [];
 
@@ -575,6 +826,7 @@ export default function ModuloIngresoMercancia({
         itemsGuardados.push({
           id: r.producto_id,
           codigo_corto: r.producto.codigo_corto,
+          codigo_proveedor: r.codigo_proveedor || null,
           referencia: r.producto.referencia,
           descripcion: r.producto.descripcion,
           marca: r.producto.marca_producto || r.producto.marca,
@@ -587,11 +839,77 @@ export default function ModuloIngresoMercancia({
         });
       }
 
+      let userEmail = '';
+      try {
+        const {
+          data: { session },
+        } = await supabase.auth.getSession();
+        userEmail = session?.user?.email || '';
+      } catch {
+        // Silencioso
+      }
+
+      // 2. Guardar cabecera ligera de auditoría/anti-duplicados en Supabase
+      let remoteSavedId = null;
+      const { data: recRemote, error: errRec } = await supabase
+        .from('recepciones_mercancia')
+        .insert({
+          proveedor_norm: provNorm,
+          proveedor_nombre: nombreProveedor,
+          numero_documento: docNorm || null,
+          fecha_documento: fechaRecepcion || null,
+          moneda: 'USD',
+          tasa_bcv: tasaNum,
+          monto_bruto_usd: Number(totales.totalCostoUSD.toFixed(2)),
+          iva_usd: 0,
+          total_usd: Number(totales.totalCostoUSD.toFixed(2)),
+          total_renglones: renglonesValidos.length,
+          total_piezas: totales.totalPiezas,
+          firma_hash: firmaHash,
+          origen: origenRecepcion,
+          items_json: itemsGuardados,
+          estado: 'activa',
+          notas: notasOperativas.trim() || null,
+          usuario_email: userEmail || null,
+        })
+        .select('id')
+        .single();
+
+      if (errRec) {
+        if (!isMissingTableError(errRec)) {
+          console.warn('No se pudo guardar recepción en Supabase:', errRec.message);
+        }
+      } else if (recRemote?.id) {
+        remoteSavedId = recRemote.id;
+        invalidateRecepcionesCache();
+      }
+
+      // 3. Guardar equivalencias aprendidas (proveedor + código_proveedor -> producto_id)
+      if (equivalenciasPendientes.length > 0 && provNorm) {
+        const rowsEquiv = equivalenciasPendientes.map((eq) => ({
+          proveedor_norm: provNorm,
+          codigo_proveedor_norm: eq.codigo_proveedor_norm,
+          descripcion_proveedor: eq.descripcion_proveedor || null,
+          producto_id: eq.producto_id,
+        }));
+        const { error: errEq } = await supabase
+          .from('equivalencias_proveedor')
+          .upsert(rowsEquiv, { onConflict: 'proveedor_norm,codigo_proveedor_norm' });
+        if (!errEq) {
+          invalidateEquivalenciasCache(provNorm);
+        }
+      }
+
       const registroHistorial = {
-        id: `REC-${Date.now()}`,
+        id: remoteSavedId || `REC-${Date.now()}`,
+        remote_id: remoteSavedId,
         fecha: fechaRecepcion,
         fechaHoraRegistro: ahoraISO,
         proveedor: nombreProveedor,
+        numero_documento: docNorm || '',
+        firma_hash: firmaHash,
+        origen: origenRecepcion,
+        usuario_email: userEmail,
         notas: notasOperativas.trim(),
         total_renglones: renglonesValidos.length,
         total_piezas: totales.totalPiezas,
@@ -601,9 +919,15 @@ export default function ModuloIngresoMercancia({
         items: itemsGuardados,
       };
 
-      setHistorialRecepciones((prev) => [registroHistorial, ...prev]);
+      if (!remoteSavedId) {
+        setHistorialRecepciones((prev) => [registroHistorial, ...prev]);
+      } else {
+        await recargarRecepcionesRemotas(true);
+      }
+
       setNotificacionExito({
         proveedor: nombreProveedor,
+        numeroDocumento: docNorm,
         piezas: totales.totalPiezas,
         renglones: renglonesValidos.length,
         totalUSD: totales.totalCostoUSD,
@@ -617,11 +941,15 @@ export default function ModuloIngresoMercancia({
 
       setRenglones([]);
       setProveedor('');
+      setNumeroDocumento('');
       setNotasOperativas('');
+      setOrigenRecepcion('manual');
+      setFirmaHashImportada('');
+      setEquivalenciasPendientes([]);
       setConfirmState(null);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch (err) {
-      mostrarToast('Error procesando la recepción: ' + err.message, 'error');
+      mostrarToast(err.message || 'Error procesando la recepción.', 'error');
     } finally {
       setGuardando(false);
     }
@@ -639,10 +967,10 @@ export default function ModuloIngresoMercancia({
         resultado.push(limpio);
       }
     };
-    historialRecepciones.forEach((r) => agregar(r.proveedor));
+    recepcionesActivasCombinadas.forEach((r) => agregar(r.proveedor));
     PROVEEDORES_SUGERIDOS.forEach(agregar);
     return resultado;
-  }, [historialRecepciones]);
+  }, [recepcionesActivasCombinadas]);
 
   return (
     <div className="space-y-5 animate-fade-in">
@@ -664,16 +992,26 @@ export default function ModuloIngresoMercancia({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {vistaTab === 'nueva' && (
-            <button
-              type="button"
-              onClick={solicitarResetear}
-              className="min-h-[38px] px-3 py-1.5 btn-secondary text-xs inline-flex items-center gap-1.5"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span>Resetear</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => setModalImportadorAbierto(true)}
+                className="min-h-[38px] px-3.5 py-1.5 btn-gradient-red text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>Importar Foto / PDF / Word</span>
+              </button>
+              <button
+                type="button"
+                onClick={solicitarResetear}
+                className="min-h-[38px] px-3 py-1.5 btn-secondary text-xs inline-flex items-center gap-1.5"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Resetear</span>
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -723,7 +1061,7 @@ export default function ModuloIngresoMercancia({
                   : 'bg-slate-100 dark:bg-white/10 text-slate-600 dark:text-slate-300'
               }`}
             >
-              {historialRecepciones.length + totalEliminadosMercancia}
+              {recepcionesActivasCombinadas.length + totalEliminadosMercancia}
             </span>
           </button>
         </div>
@@ -742,7 +1080,8 @@ export default function ModuloIngresoMercancia({
                 Recepción procesada con éxito
               </p>
               <p className="text-slate-700 dark:text-slate-300">
-                Proveedor: <strong>{notificacionExito.proveedor}</strong> ·{' '}
+                Proveedor: <strong>{notificacionExito.proveedor}</strong>
+                {notificacionExito.numeroDocumento ? ` · Doc: ${notificacionExito.numeroDocumento}` : ''} ·{' '}
                 {notificacionExito.renglones} productos · +{notificacionExito.piezas} unidades · Total:{' '}
                 <strong className="font-mono">{formatUSD(notificacionExito.totalUSD)}</strong>
               </p>
@@ -759,9 +1098,9 @@ export default function ModuloIngresoMercancia({
         </div>
       )}
 
-      {/* Proveedor y Fecha */}
+      {/* Proveedor, Nro Documento y Fecha */}
       <div className="surface-card p-4 sm:p-5 grid grid-cols-1 md:grid-cols-12 gap-4">
-        <div className="md:col-span-8 space-y-1.5">
+        <div className="md:col-span-5 space-y-1.5">
           <div className="flex items-center justify-between gap-2">
             <label
               htmlFor="input-proveedor-recepcion"
@@ -770,7 +1109,7 @@ export default function ModuloIngresoMercancia({
               Proveedor
             </label>
             <span className="text-[11px] text-slate-400 dark:text-slate-500">
-              Elige de la lista o escribe uno nuevo
+              Elige o escribe uno
             </span>
           </div>
 
@@ -783,6 +1122,24 @@ export default function ModuloIngresoMercancia({
         </div>
 
         <div className="md:col-span-4 space-y-1.5">
+          <label
+            htmlFor="input-nro-doc-recepcion"
+            className="text-xs font-semibold text-slate-700 dark:text-slate-300 block"
+          >
+            Nro. Factura / Pedido (anti-duplicados)
+          </label>
+          <input
+            id="input-nro-doc-recepcion"
+            type="text"
+            autoComplete="off"
+            value={numeroDocumento}
+            onChange={(e) => setNumeroDocumento(e.target.value.toUpperCase())}
+            placeholder="Ej. 442054"
+            className="input-field h-10 px-3 font-mono font-semibold uppercase"
+          />
+        </div>
+
+        <div className="md:col-span-3 space-y-1.5">
           <label className="text-xs font-semibold text-slate-700 dark:text-slate-300 block">
             Fecha de recepción
           </label>
@@ -919,7 +1276,7 @@ export default function ModuloIngresoMercancia({
                   Entradas activas ({resumenHistKpi.totalUnidades} un.)
                 </span>
                 <div className="font-heading text-2xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">
-                  {historialRecepciones.length}
+                  {recepcionesActivasCombinadas.length}
                 </div>
               </div>
               <div className="w-10 h-10 rounded-xl bg-slate-100 dark:bg-white/[0.06] text-slate-600 dark:text-slate-300 flex items-center justify-center shrink-0">
@@ -963,9 +1320,9 @@ export default function ModuloIngresoMercancia({
                 {[
                   {
                     id: 'todo',
-                    label: `Todo (${historialRecepciones.length + totalEliminadosMercancia})`,
+                    label: `Todo (${recepcionesActivasCombinadas.length + totalEliminadosMercancia})`,
                   },
-                  { id: 'entradas', label: `Entradas (${historialRecepciones.length})` },
+                  { id: 'entradas', label: `Entradas (${recepcionesActivasCombinadas.length})` },
                   { id: 'eliminados', label: `Eliminados (${totalEliminadosMercancia})` },
                 ].map((sub) => (
                   <button
@@ -987,7 +1344,7 @@ export default function ModuloIngresoMercancia({
               </div>
 
               <div className="flex items-center gap-2">
-                {subTabHistorico === 'entradas' && historialRecepciones.length > 0 && (
+                {subTabHistorico === 'entradas' && recepcionesActivasCombinadas.length > 0 && (
                   <button
                     type="button"
                     onClick={() => setConfirmState({ type: 'clearHistory' })}
@@ -1129,11 +1486,17 @@ export default function ModuloIngresoMercancia({
                                 </div>
                               ) : (
                                 <div>
-                                  <div className="font-semibold uppercase text-slate-900 dark:text-white">
-                                    {reg.proveedor}
+                                  <div className="font-semibold uppercase text-slate-900 dark:text-white flex items-center gap-1.5 flex-wrap">
+                                    <span>{reg.proveedor}</span>
+                                    {reg.numero_documento && (
+                                      <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-white/10 text-slate-600 dark:text-slate-300">
+                                        Doc: {reg.numero_documento}
+                                      </span>
+                                    )}
                                   </div>
                                   <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate max-w-md">
                                     {reg.total_renglones} producto(s)
+                                    {reg.usuario_email ? ` · ${reg.usuario_email}` : ''}
                                     {reg.notas ? ` · ${reg.notas}` : ''}
                                   </div>
                                   {esRecepElim && reg.motivo_eliminacion && (
@@ -1212,10 +1575,7 @@ export default function ModuloIngresoMercancia({
                                   </button>
                                   <button
                                     type="button"
-                                    onClick={() => {
-                                      setEliminadosRecepciones(removeDeletedRecepcion(reg.audit_id));
-                                      mostrarToast('Eliminado definitivo de la papelera.', 'success');
-                                    }}
+                                    onClick={() => borrarRecepcionEliminadaDefinitivo(reg)}
                                     aria-label="Borrar definitivo"
                                     className="w-9 h-9 bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 rounded-xl inline-flex items-center justify-center cursor-pointer"
                                   >
@@ -1296,8 +1656,13 @@ export default function ModuloIngresoMercancia({
                           </div>
                         ) : (
                           <div>
-                            <p className="font-semibold text-sm uppercase text-slate-900 dark:text-white">
-                              {reg.proveedor}
+                            <p className="font-semibold text-sm uppercase text-slate-900 dark:text-white flex items-center gap-1.5 flex-wrap">
+                              <span>{reg.proveedor}</span>
+                              {reg.numero_documento && (
+                                <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-white/10 text-slate-700 dark:text-slate-300">
+                                  Doc: {reg.numero_documento}
+                                </span>
+                              )}
                             </p>
                             <p className="text-xs text-slate-500 dark:text-slate-400">
                               {reg.total_renglones} producto(s) · +{reg.total_piezas} un. ·{' '}
@@ -1343,10 +1708,7 @@ export default function ModuloIngresoMercancia({
                               </button>
                               <button
                                 type="button"
-                                onClick={() => {
-                                  setEliminadosRecepciones(removeDeletedRecepcion(reg.audit_id));
-                                  mostrarToast('Eliminado definitivo.', 'success');
-                                }}
+                                onClick={() => borrarRecepcionEliminadaDefinitivo(reg)}
                                 className="px-2.5 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-xs font-semibold cursor-pointer"
                               >
                                 Borrar
@@ -1411,13 +1773,31 @@ export default function ModuloIngresoMercancia({
         confirmLabel="Sí, archivar"
         cancelLabel="Cancelar"
         variant="danger"
-        onConfirm={() => {
-          const actualizados = recordBulkDeletedRecepciones(
-            historialRecepciones,
-            'Archivadas masivamente desde Histórico'
-          );
-          setEliminadosRecepciones(actualizados);
-          setHistorialRecepciones([]);
+        onConfirm={async () => {
+          const remoteIds = recepcionesRemotas
+            .filter((r) => r.estado !== 'anulada' && r.remote_id)
+            .map((r) => r.remote_id);
+
+          if (remoteIds.length > 0) {
+            await supabase
+              .from('recepciones_mercancia')
+              .update({
+                estado: 'anulada',
+                motivo_anulacion: 'Archivadas masivamente desde Histórico',
+              })
+              .in('id', remoteIds);
+            invalidateRecepcionesCache();
+            await recargarRecepcionesRemotas(true);
+          }
+
+          if (historialRecepciones.length > 0) {
+            const actualizados = recordBulkDeletedRecepciones(
+              historialRecepciones,
+              'Archivadas masivamente desde Histórico'
+            );
+            setEliminadosRecepciones(actualizados);
+            setHistorialRecepciones([]);
+          }
           setConfirmState(null);
           mostrarToast('Recepciones movidas a Eliminados.', 'warning');
         }}
@@ -1536,6 +1916,7 @@ export default function ModuloIngresoMercancia({
         description="Se sumará el stock recibido al inventario actual y se actualizarán los costos."
         details={[
           { label: 'Proveedor', value: (proveedor || 'PROVEEDOR GENERAL').trim() },
+          ...(numeroDocumento ? [{ label: 'Documento', value: numeroDocumento }] : []),
           { label: 'Fecha', value: fechaRecepcion },
           { label: 'Productos válidos', value: String(totales.cantItems) },
           { label: 'Unidades a sumar', value: `+${totales.totalPiezas} un.` },
@@ -1635,7 +2016,7 @@ export default function ModuloIngresoMercancia({
         createPortal(
           <div
             {...getBackdropProps(() => setModalCrearExpress(null))}
-            className="fixed inset-0 z-[10000] bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto animate-fade-in"
+            className="fixed inset-0 z-[10050] bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto animate-fade-in"
           >
             <div
               onClick={(e) => e.stopPropagation()}
@@ -1882,6 +2263,33 @@ export default function ModuloIngresoMercancia({
           tasaBCV={tasaBCV}
         />
       )}
+
+      <ImportadorFacturaModal
+        open={modalImportadorAbierto}
+        onClose={() => setModalImportadorAbierto(false)}
+        productos={productos}
+        tasaBCV={tasaBCV}
+        proveedoresSugeridos={listaProveedores}
+        historialRecepcionesLocal={recepcionesActivasCombinadas}
+        onVerRecepcionExistente={(dup) => {
+          const encontrada =
+            recepcionesActivasCombinadas.find(
+              (r) =>
+                (dup.id && (r.remote_id === dup.id || r.id === dup.id)) ||
+                (dup.numero_documento &&
+                  normalizeCodigo(r.numero_documento) === normalizeCodigo(dup.numero_documento))
+            ) || dup;
+          setModalImportadorAbierto(false);
+          setVistaTab('historico');
+          if (encontrada.items) {
+            setRecepcionDetalleModal(encontrada);
+          }
+        }}
+        onAbrirCrearExpress={(prefill, onCreated) =>
+          abrirModalCrearExpress(null, '', prefill, onCreated)
+        }
+        onConfirmarImportacion={aplicarImportacionFactura}
+      />
     </div>
   );
 }
